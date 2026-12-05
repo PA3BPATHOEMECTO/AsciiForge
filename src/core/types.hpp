@@ -38,7 +38,8 @@ enum class AsciiPreset : int {
 
 enum class ColorMode : int {
     LumaShadedMono = 0,
-    TrueColor,
+    TrueColor,       // Vivid source video colors on glyphs over clean backdrop
+    FullColorRich,   // Vivid source video colors on glyphs + subtle tinted cell glow (1:1 vibrant look!)
     GradientDuotone
 };
 
@@ -127,11 +128,11 @@ inline void applyPreset(AsciiConfig& cfg, AsciiPreset p) {
             cfg.bgRgb = 0x090C11;
             cfg.fgRgb = 0xFFFFFF;
             cfg.fg2Rgb = 0x3CE8B5;
-            cfg.contrast = 1.14f;
+            cfg.contrast = 1.12f;
             cfg.brightness = 0.04f;
-            cfg.gamma = 0.96f;
-            cfg.edgeBoost = 0.20f;
-            cfg.minShadow = 0.16f;
+            cfg.gamma = 0.94f;
+            cfg.edgeBoost = 0.22f;
+            cfg.minShadow = 0.25f;
             cfg.scanlines = false;
             cfg.bloom = true;
             cfg.invert = false;

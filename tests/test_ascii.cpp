@@ -102,6 +102,13 @@ int main() {
     }
     CHECK(peakR > peakG + 60);
 
+    // 4b. Test FullColorRich (source colors + subtle tinted background per cell)
+    tcCfg.colorMode = af::ColorMode::FullColorRich;
+    tcCfg.bloom = false;
+    af::render::renderAsciiFrameRgb24(atlas, tcCfg, cells.data(), cols, rows, outRgb.data(), 1920, 1080);
+    // Corner pixel inside cell background should reflect red tint above bgRgb (0x09)
+    CHECK(outRgb[(200 * 1920 + 200) * 3 + 0] > 0x20);
+
     // 5. Wallpaper Engine path sanitization, temp staging, & atomic commit
     CHECK(af::we::sanitizeFolderName(L"  My:Cool/Ascii*Test?  ") == L"My_Cool_Ascii_Test_");
     fs::path tmpDir = fs::temp_directory_path() / L"AsciiForgeTestProj";

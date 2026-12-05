@@ -193,19 +193,34 @@ void renderAsciiFrameRgb24(const GlyphAtlas& atlas,
             gi = std::clamp(gi, 0, nGlyphs - 1);
             if (gi == 0 && atlas.charset[0] == L' ') continue;
 
-            // Compute shaded cell foreground color
+            // Compute foreground (+ optional cell-tinted background for FullColorRich)
             uint8_t cR = fgR, cG = fgG, cB = fgB;
+            uint8_t cellBgR = bgR, cellBgG = bgG, cellBgB = bgB;
             float shade = minSh + (1.0f - minSh) * val;
 
-            if (cfg.colorMode == ColorMode::TrueColor) {
+            if (cfg.colorMode == ColorMode::TrueColor || cfg.colorMode == ColorMode::FullColorRich) {
                 float r = srcCellsRgb[idx * 3 + 0] / 255.0f;
                 float g = srcCellsRgb[idx * 3 + 1] / 255.0f;
                 float b = srcCellsRgb[idx * 3 + 2] / 255.0f;
-                // Preserve hue & boost readability
-                float gain = (0.32f + 0.68f * shade) * 1.12f;
-                cR = clampByte(static_cast<int>(r * gain * 255.0f));
-                cG = clampByte(static_cast<int>(g * gain * 255.0f));
-                cB = clampByte(static_cast<int>(b * gain * 255.0f));
+                // Apply user contrast/brightness/gamma directly to RGB while keeping vibrant hue
+                float rawL = std::max(0.001f, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+                // Mild saturation & brightness compensation so sparse glyphs match original source vibrancy
+                float sat = 1.24f;
+                float sr = rawL + (r - rawL) * sat;
+                float sg = rawL + (g - rawL) * sat;
+                float sb = rawL + (b - rawL) * sat;
+                float toneScale = (val / rawL) * 1.18f;
+                toneScale = std::clamp(toneScale, 0.45f, 2.2f);
+                cR = clampByte(static_cast<int>(clamp01(sr * toneScale) * 255.0f));
+                cG = clampByte(static_cast<int>(clamp01(sg * toneScale) * 255.0f));
+                cB = clampByte(static_cast<int>(clamp01(sb * toneScale) * 255.0f));
+
+                if (cfg.colorMode == ColorMode::FullColorRich) {
+                    // Subtle 24% source tint in cell background so colored videos keep full luminance & richness
+                    cellBgR = clampByte(static_cast<int>(bgR * 0.76f + clamp01(sr) * 255.0f * 0.24f));
+                    cellBgG = clampByte(static_cast<int>(bgG * 0.76f + clamp01(sg) * 255.0f * 0.24f));
+                    cellBgB = clampByte(static_cast<int>(bgB * 0.76f + clamp01(sb) * 255.0f * 0.24f));
+                }
             } else if (cfg.colorMode == ColorMode::GradientDuotone) {
                 float t = clamp01(0.55f * (static_cast<float>(cx) / cols) + 0.45f * (static_cast<float>(cy) / rows));
                 float rMix = fgR * (1.0f - t) + fg2R * t;
@@ -227,16 +242,23 @@ void renderAsciiFrameRgb24(const GlyphAtlas& atlas,
                 const uint8_t* aRow = gp + py * atlas.cellW;
                 for (int px = 0; px < atlas.cellW; ++px) {
                     uint8_t a = aRow[px];
-                    if (a == 0) continue;
+                    if (a == 0) {
+                        if (cellBgR != bgR || cellBgG != bgG || cellBgB != bgB) {
+                            dstRow[px * 3 + 0] = cellBgR;
+                            dstRow[px * 3 + 1] = cellBgG;
+                            dstRow[px * 3 + 2] = cellBgB;
+                        }
+                        continue;
+                    }
                     if (a >= 250) {
                         dstRow[px * 3 + 0] = cR;
                         dstRow[px * 3 + 1] = cG;
                         dstRow[px * 3 + 2] = cB;
                     } else {
                         uint8_t ia = static_cast<uint8_t>(255 - a);
-                        dstRow[px * 3 + 0] = static_cast<uint8_t>((bgR * ia + cR * a + 128) >> 8);
-                        dstRow[px * 3 + 1] = static_cast<uint8_t>((bgG * ia + cG * a + 128) >> 8);
-                        dstRow[px * 3 + 2] = static_cast<uint8_t>((bgB * ia + cB * a + 128) >> 8);
+                        dstRow[px * 3 + 0] = static_cast<uint8_t>((cellBgR * ia + cR * a + 128) >> 8);
+                        dstRow[px * 3 + 1] = static_cast<uint8_t>((cellBgG * ia + cG * a + 128) >> 8);
+                        dstRow[px * 3 + 2] = static_cast<uint8_t>((cellBgB * ia + cB * a + 128) >> 8);
                     }
                 }
             }
