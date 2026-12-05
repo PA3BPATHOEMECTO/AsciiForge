@@ -72,7 +72,8 @@ private:
         SliderEdge,
         ApplyToWe,
         ExportMp4,
-        OpenOutputFolder
+        OpenOutputFolder,
+        ReapplyWe
     };
 
     struct HitZone {
@@ -113,6 +114,7 @@ private:
     void browseWeFolder();
     void installFfmpegWinget();
     void openOutputFolder();
+    void reapplyLastToWe();
     std::wstring defaultTitleFromPath(const std::wstring& path) const;
     std::wstring tr(const wchar_t* ru, const wchar_t* en) const;
     void applySliderFromX(const HitZone& hz, int clientX);

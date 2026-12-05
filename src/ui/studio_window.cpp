@@ -718,9 +718,12 @@ void StudioWindow::paint(HDC hdc) {
         float btnH = 42.0f * s;
         bool isRend = rendering_.load();
         bool showFld = (!lastProjectDir_.empty() && !isRend);
-        float fldW = showFld ? (108.0f * s) : 0.0f;
-        float expW = showFld ? (142.0f * s) : (168.0f * s);
-        float mainBtnW = std::max(180.0f * s, m.leftW - 28.0f * s - expW - (showFld ? fldW + 20.0f * s : 10.0f * s));
+        bool showReapply = (showFld && we_.found);
+        float fldW = showFld ? (94.0f * s) : 0.0f;
+        float reapW = showReapply ? (98.0f * s) : 0.0f;
+        float expW = showFld ? (130.0f * s) : (164.0f * s);
+        float rightBtnsTotal = expW + (showReapply ? reapW + 8.0f * s : 0.0f) + (showFld ? fldW + 8.0f * s : 0.0f);
+        float mainBtnW = std::max(180.0f * s, m.leftW - 28.0f * s - rightBtnsTotal - 10.0f * s);
 
         Gdiplus::RectF mainBtn(m.leftX + 14.0f * s, btnY, mainBtnW, btnH);
         int mainHi = addHit(mainBtn, HitAction::ApplyToWe);
@@ -742,19 +745,29 @@ void StudioWindow::paint(HDC hdc) {
                          -1, &fH2, mainBtn, &sfC, &brDark);
         }
 
-        float secX = mainBtn.X + mainBtn.Width + 10.0f * s;
-        Gdiplus::RectF expBtn(secX, btnY, expW, btnH);
+        float curX = mainBtn.X + mainBtn.Width + 10.0f * s;
+        Gdiplus::RectF expBtn(curX, btnY, expW, btnH);
         int expHi = addHit(expBtn, HitAction::ExportMp4);
         fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == expHi ? argb(46, 255, 255, 255) : argb(24, 255, 255, 255)), expBtn, 10.0f * s);
         drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), expBtn, 10.0f * s);
-        g.DrawString(tr(L"↓ Экспорт MP4", L"↓ Export MP4").c_str(), -1, &fBody, expBtn, &sfC, &brText);
+        g.DrawString(tr(L"↓ Экспорт MP4", L"↓ Export MP4").c_str(), -1, &fSmall, expBtn, &sfC, &brText);
+        curX += expW + 8.0f * s;
+
+        if (showReapply) {
+            Gdiplus::RectF reapBtn(curX, btnY, reapW, btnH);
+            int rHi = addHit(reapBtn, HitAction::ReapplyWe);
+            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == rHi ? argb(52, 56, 189, 248) : argb(28, 56, 189, 248)), reapBtn, 10.0f * s);
+            drawRoundRect(g, Gdiplus::Pen(argb(110, 56, 189, 248), 1.0f), reapBtn, 10.0f * s);
+            g.DrawString(tr(L"▶ В WE", L"▶ Apply").c_str(), -1, &fSmall, reapBtn, &sfC, &brText);
+            curX += reapW + 8.0f * s;
+        }
 
         if (showFld) {
-            Gdiplus::RectF fldBtn(expBtn.X + expBtn.Width + 10.0f * s, btnY, fldW, btnH);
+            Gdiplus::RectF fldBtn(curX, btnY, fldW, btnH);
             int fldHi = addHit(fldBtn, HitAction::OpenOutputFolder);
             fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == fldHi ? argb(46, 255, 255, 255) : argb(24, 255, 255, 255)), fldBtn, 10.0f * s);
             drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), fldBtn, 10.0f * s);
-            g.DrawString(tr(L"↗ Папка", L"↗ Folder").c_str(), -1, &fBody, fldBtn, &sfC, &brText);
+            g.DrawString(tr(L"↗ Папка", L"↗ Folder").c_str(), -1, &fSmall, fldBtn, &sfC, &brText);
         }
 
         // =====================================================================
@@ -1215,6 +1228,7 @@ void StudioWindow::startRender(bool installToWe) {
 
         std::wstring finalProjDir;
         std::wstring finalMp4;
+        af::we::ApplyOutcome applyRes = af::we::ApplyOutcome::Failed;
         if (ok) {
             MediaInfo checkOut = af::media::probeMedia(ff_, stageMp4);
             if (!checkOut.valid) {
@@ -1224,7 +1238,8 @@ void StudioWindow::startRender(bool installToWe) {
                 ok = false;
                 err = "Failed to copy finished project into target folder";
             } else if (installToWe && weSnap.found) {
-                af::we::applyWallpaper(weSnap, finalMp4, allMon);
+                std::wstring projJson = (fs::path(finalProjDir) / L"project.json").wstring();
+                applyRes = af::we::applyWallpaper(weSnap, projJson, allMon);
             }
         }
 
@@ -1239,11 +1254,21 @@ void StudioWindow::startRender(bool installToWe) {
             if (ok) {
                 lastOutputMp4_ = finalMp4;
                 lastProjectDir_ = finalProjDir;
-                statusBanner_ = (installToWe && weSnap.found)
-                    ? tr(L"✓ Готово! Обои сохранены и применены в Wallpaper Engine!",
-                         L"✓ Done! Wallpaper saved & applied in Wallpaper Engine!")
-                    : tr(L"✓ Готово! Обои и проект сохранены в выбранную папку.",
-                         L"✓ Done! Wallpaper & WE project saved to folder.");
+                if (installToWe && weSnap.found) {
+                    if (applyRes == af::we::ApplyOutcome::Applied) {
+                        statusBanner_ = tr(L"✓ Готово! Обои сохранены и применены в Wallpaper Engine!",
+                                           L"✓ Done! Wallpaper saved & applied in Wallpaper Engine!");
+                    } else if (applyRes == af::we::ApplyOutcome::SafeStartBlocking) {
+                        statusBanner_ = tr(L"✓ Сохранено в WE! Подтвердите окно Safe Start в WE и нажмите «▶ В WE»",
+                                           L"✓ Saved! Dismiss Safe Start in Wallpaper Engine, then click Apply");
+                    } else {
+                        statusBanner_ = tr(L"✓ Сохранено в библиотеку WE (откройте «Установленные» в Wallpaper Engine)",
+                                           L"✓ Saved to WE library (select it in Wallpaper Engine Installed tab)");
+                    }
+                } else {
+                    statusBanner_ = tr(L"✓ Готово! Обои и проект сохранены в выбранную папку.",
+                                       L"✓ Done! Wallpaper & WE project saved to folder.");
+                }
             } else if (cancelRender_.load()) {
                 statusBanner_ = tr(L"Рендер отменён.", L"Render cancelled.");
             } else {
@@ -1305,6 +1330,35 @@ void StudioWindow::openOutputFolder() {
     if (!lastProjectDir_.empty()) {
         ShellExecuteW(nullptr, L"open", lastProjectDir_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
+}
+
+void StudioWindow::reapplyLastToWe() {
+    if (lastProjectDir_.empty() || !we_.found || rendering_.load()) return;
+    std::wstring projJson = (fs::path(lastProjectDir_) / L"project.json").wstring();
+    WeInfo weSnap = we_;
+    bool allMon = allMonitors_;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        statusBanner_ = tr(L"Применяю обои в Wallpaper Engine...", L"Applying wallpaper to Wallpaper Engine...");
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    std::thread([this, weSnap, projJson, allMon]() {
+        auto res = af::we::applyWallpaper(weSnap, projJson, allMon);
+        if (shuttingDown_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (res == af::we::ApplyOutcome::Applied) {
+                statusBanner_ = tr(L"✓ Обои применены в Wallpaper Engine!", L"✓ Applied in Wallpaper Engine!");
+            } else if (res == af::we::ApplyOutcome::SafeStartBlocking) {
+                statusBanner_ = tr(L"Закройте окно Safe Start / Error в WE, затем нажмите «▶ В WE»",
+                                   L"Dismiss Safe Start / Error in WE first, then click Apply");
+            } else {
+                statusBanner_ = tr(L"Выберите обои в окне Wallpaper Engine -> Установленные",
+                                   L"Select the wallpaper inside Wallpaper Engine -> Installed");
+            }
+        }
+        if (hwnd_) PostMessageW(hwnd_, WM_APP_ENV_REFRESH, 0, 0);
+    }).detach();
 }
 
 LRESULT CALLBACK StudioWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1562,6 +1616,7 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     case HitAction::ApplyToWe:        startRender(true); return 0;
                     case HitAction::ExportMp4:        startRender(false); return 0;
                     case HitAction::OpenOutputFolder: openOutputFolder(); return 0;
+                    case HitAction::ReapplyWe:        reapplyLastToWe(); return 0;
                     default: break;
                 }
             }

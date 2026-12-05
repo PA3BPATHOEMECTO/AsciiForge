@@ -2,6 +2,7 @@
 #include <tlhelp32.h>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -28,34 +29,84 @@ static std::wstring checkWeDir(const std::wstring& dir) {
     return {};
 }
 
-static std::wstring findRunningWeExe(bool& isRunning) {
-    isRunning = false;
+static std::set<DWORD> collectWePids(std::wstring* outExePath = nullptr) {
+    std::set<DWORD> pids;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return {};
+    if (snap == INVALID_HANDLE_VALUE) return pids;
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    std::wstring found;
     if (Process32FirstW(snap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, L"wallpaper64.exe") == 0 ||
                 _wcsicmp(pe.szExeFile, L"wallpaper32.exe") == 0) {
-                isRunning = true;
-                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                if (hProc) {
-                    wchar_t pathBuf[MAX_PATH * 2]{};
-                    DWORD sz = MAX_PATH * 2;
-                    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
-                        found = std::wstring(pathBuf, sz);
+                pids.insert(pe.th32ProcessID);
+                if (outExePath && outExePath->empty()) {
+                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                    if (hProc) {
+                        wchar_t pathBuf[MAX_PATH * 2]{};
+                        DWORD sz = MAX_PATH * 2;
+                        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+                            *outExePath = std::wstring(pathBuf, sz);
+                        }
+                        CloseHandle(hProc);
                     }
-                    CloseHandle(hProc);
                 }
-                if (!found.empty()) break;
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    return pids;
+}
+
+static std::wstring findRunningWeExe(bool& isRunning) {
+    std::wstring found;
+    auto pids = collectWePids(&found);
+    isRunning = !pids.empty();
     return found;
+}
+
+struct BlockingCheckCtx {
+    const std::set<DWORD>* pids = nullptr;
+    bool foundBlocking = false;
+};
+
+static BOOL CALLBACK enumWeWindowsCb(HWND hwnd, LPARAM lp) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    auto* ctx = reinterpret_cast<BlockingCheckCtx*>(lp);
+    if (!ctx->pids->count(pid)) return TRUE;
+
+    wchar_t title[256]{};
+    GetWindowTextW(hwnd, title, 256);
+    std::wstring t(title);
+    if (t.find(L"Safe Start") != std::wstring::npos ||
+        t.find(L"Safe Mode") != std::wstring::npos ||
+        t == L"Error" ||
+        t.find(L"Безопасный") != std::wstring::npos) {
+        ctx->foundBlocking = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool hasWeBlockingModal() {
+    auto pids = collectWePids();
+    if (pids.empty()) return false;
+    BlockingCheckCtx ctx{&pids, false};
+    EnumWindows(enumWeWindowsCb, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.foundBlocking;
+}
+
+static bool isWeSafeModeSetInConfig(const std::wstring& installDir) {
+    if (installDir.empty()) return false;
+    fs::path cfg = fs::path(installDir) / L"config.json";
+    std::ifstream f(cfg, std::ios::binary);
+    if (!f) return false;
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return content.find("\"safemode\" : true") != std::string::npos ||
+           content.find("\"safemode\":true") != std::string::npos;
 }
 
 static std::wstring readRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName) {
@@ -113,7 +164,7 @@ static bool launchAndWaitControl(const std::wstring& exePath, const std::wstring
     BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi);
     if (!ok) return false;
     if (waitForExit) {
-        WaitForSingleObject(pi.hProcess, 4500);
+        WaitForSingleObject(pi.hProcess, 5000);
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -258,7 +309,6 @@ bool commitProjectAtomically(const std::wstring& stageDir,
     fs::create_directories(fs::path(targetParentDir), ec);
     std::wstring baseName = sanitizeFolderName(title);
 
-    // Pick clean folder; if Wallpaper Engine currently locks an active wallpaper of same name, use numbered suffix
     fs::path dstDir = fs::path(targetParentDir) / baseName;
     for (int attempt = 1; attempt <= 20; ++attempt) {
         fs::path candDir = (attempt == 1) ? dstDir : (fs::path(targetParentDir) / (baseName + L" (" + std::to_wstring(attempt) + L")"));
@@ -308,27 +358,41 @@ bool writeVideoProjectJson(const std::wstring& projectDir, const std::wstring& t
     return f.good();
 }
 
-bool applyWallpaper(const WeInfo& we, const std::wstring& mp4OrProjectPath, bool allMonitors) {
-    if (!we.found || mp4OrProjectPath.empty()) return false;
+ApplyOutcome applyWallpaper(const WeInfo& we, const std::wstring& targetPath, bool allMonitors) {
+    if (!we.found || targetPath.empty()) return ApplyOutcome::Failed;
 
     bool runningNow = false;
     findRunningWeExe(runningNow);
+
+    // CRITICAL: Never fire -control openWallpaper while Safe Start modal is active or about to open
+    // (sending IPC while WE's Safe Start modal pauses monitor initialization causes 0xC0000005 null dereference!)
+    if (hasWeBlockingModal()) {
+        return ApplyOutcome::SafeStartBlocking;
+    }
     if (!runningNow) {
+        if (isWeSafeModeSetInConfig(we.installDir)) {
+            launchAndWaitControl(we.exePath, L"", false);
+            return ApplyOutcome::SafeStartBlocking;
+        }
         launchAndWaitControl(we.exePath, L"", false);
-        Sleep(2200);
+        for (int i = 0; i < 16; ++i) {
+            Sleep(350);
+            if (hasWeBlockingModal()) return ApplyOutcome::SafeStartBlocking;
+        }
     }
 
-    // Give WE directory watcher a moment to index newly committed project.json before control IPC
-    Sleep(550);
+    // Give WE directory watcher time to index the newly committed project.json before control IPC
+    Sleep(600);
+    if (hasWeBlockingModal()) return ApplyOutcome::SafeStartBlocking;
 
     int nMon = allMonitors ? monitorCount() : 1;
     bool ok = true;
     for (int m = 0; m < nMon; ++m) {
-        std::wstring args = L"-control openWallpaper -file \"" + mp4OrProjectPath + L"\" -monitor " + std::to_wstring(m);
+        std::wstring args = L"-control openWallpaper -file \"" + targetPath + L"\" -monitor " + std::to_wstring(m);
         if (!launchAndWaitControl(we.exePath, args, true)) ok = false;
-        if (m + 1 < nMon) Sleep(450);
+        if (m + 1 < nMon) Sleep(650);
     }
-    return ok;
+    return ok ? ApplyOutcome::Applied : ApplyOutcome::Failed;
 }
 
 } // namespace af::we
