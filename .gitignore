@@ -1,0 +1,22 @@
+# Build artifacts & compiled objects
+build/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.idb
+*.lib
+*.exp
+
+# Visual Studio / IDE caches
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+out/
+
+# Generated exports / user media
+*.mp4
+*.log
