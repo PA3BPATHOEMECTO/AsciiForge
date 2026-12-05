@@ -6,7 +6,7 @@
 
 [![OS](https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D4?style=for-the-badge&logo=windows)]()
 [![C++20](https://img.shields.io/badge/C%2B%2B20-Native%20Win32%20%2F%20GDI%2B-3CE8B5?style=for-the-badge&logo=cplusplus)]()
-[![Size](https://img.shields.io/badge/Single%20EXE-~499%20KB-2DD4BF?style=for-the-badge)]()
+[![Size](https://img.shields.io/badge/Single%20EXE-~518%20KB-2DD4BF?style=for-the-badge)]()
 [![Wallpaper Engine](https://img.shields.io/badge/Wallpaper%20Engine-1--Click%20Apply-38BDF8?style=for-the-badge)]()
 
 **AsciiForge** — быстрая настольная студия на нативном C++20 для превращения любых видео и GIF (`.mp4`, `.mov`, `.mkv`, `.webm`, `.gif`) в чёткие **ASCII-обои** с **живым Split-предпросмотром** в реальном времени и установкой в **Wallpaper Engine в 1 клик**.

@@ -8,6 +8,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -60,12 +61,10 @@ static void downsampleAreaRgb(const uint8_t* src, int sw, int sh, uint8_t* dst, 
     if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     for (int y = 0; y < dh; ++y) {
         int y0 = (y * sh) / dh;
-        int y1 = std::max(y0 + 1, ((y + 1) * sh) / dh);
-        y1 = std::min(sh, y1);
+        int y1 = std::min(sh, std::max(y0 + 1, ((y + 1) * sh) / dh));
         for (int x = 0; x < dw; ++x) {
             int x0 = (x * sw) / dw;
-            int x1 = std::max(x0 + 1, ((x + 1) * sw) / dw);
-            x1 = std::min(sw, x1);
+            int x1 = std::min(sw, std::max(x0 + 1, ((x + 1) * sw) / dw));
             uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
             for (int sy = y0; sy < y1; ++sy) {
                 const uint8_t* row = src + static_cast<size_t>(sy) * sw * 3;
@@ -122,9 +121,43 @@ std::wstring StudioWindow::defaultTitleFromPath(const std::wstring& path) const 
     return stem + L" ASCII";
 }
 
-bool StudioWindow::create(HINSTANCE hInst, bool smokeTest) {
+StudioWindow::LayoutMetrics StudioWindow::computeLayout(int w, int h) const {
+    LayoutMetrics m;
+    m.w = std::max(640, w);
+    m.h = std::max(480, h);
+    const float s = dpiScale_;
+    const float padOuter = 18.0f * s;
+    const float gap = 14.0f * s;
+
+    m.rightW = 408.0f * s;
+    m.leftX = padOuter;
+    m.leftW = std::max(420.0f * s, static_cast<float>(m.w) - m.rightW - padOuter * 2.0f - gap);
+    m.rightX = m.leftX + m.leftW + gap;
+    m.bodyTop = 64.0f * s;
+    m.bodyH = std::max(380.0f * s, static_cast<float>(m.h) - m.bodyTop - 16.0f * s);
+
+    m.titleBarTop = m.bodyTop;
+    m.titleBarH = 46.0f * s;
+    m.labelX = m.leftX + 14.0f * s;
+    m.labelW = langRu_ ? (72.0f * s) : (44.0f * s);
+    m.openBtnW = 142.0f * s;
+    m.demoBtnW = 82.0f * s;
+    m.openBtnX = m.leftX + m.leftW - 8.0f * s - m.openBtnW;
+    m.demoBtnX = m.openBtnX - 8.0f * s - m.demoBtnW;
+    m.titleBoxX = m.labelX + m.labelW + 6.0f * s;
+    m.titleBoxW = std::max(90.0f * s, m.demoBtnX - 10.0f * s - m.titleBoxX);
+
+    m.actH = 104.0f * s;
+    m.prevCardY = m.bodyTop + m.titleBarH + 12.0f * s;
+    m.prevCardH = std::max(210.0f * s, m.bodyH - m.titleBarH - 12.0f * s - m.actH - 12.0f * s);
+    m.actY = m.prevCardY + m.prevCardH + 12.0f * s;
+    return m;
+}
+
+bool StudioWindow::create(HINSTANCE hInst, bool smokeTest, const std::wstring& dumpUiPath) {
     hInst_ = hInst;
     smokeTest_ = smokeTest;
+    dumpUiPath_ = dumpUiPath;
     langRu_ = isRussianSystemUi();
     applyPreset(cfg_, AsciiPreset::SilverTerminal);
 
@@ -133,7 +166,7 @@ bool StudioWindow::create(HINSTANCE hInst, bool smokeTest) {
     statusBanner_ = we_.found
         ? tr(L"Готов к работе • Перетащите видео или нажмите «Выбрать видео»",
              L"Ready • Drag & drop a video or click Open Video")
-        : tr(L"Готов • Укажите путь к Wallpaper Engine или экспортируйте в MP4",
+        : tr(L"Готов • Укажите папку Wallpaper Engine или экспортируйте в MP4",
              L"Ready • Locate Wallpaper Engine or export standalone MP4");
 
     WNDCLASSEXW wc{};
@@ -153,11 +186,11 @@ bool StudioWindow::create(HINSTANCE hInst, bool smokeTest) {
     dpiScale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
 
     int winW = static_cast<int>(1280 * dpiScale_);
-    int winH = static_cast<int>(800 * dpiScale_);
+    int winH = static_cast<int>(820 * dpiScale_);
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    winW = std::min(winW, static_cast<int>(wa.right - wa.left - 32));
-    winH = std::min(winH, static_cast<int>(wa.bottom - wa.top - 32));
+    winW = std::min(winW, static_cast<int>(wa.right - wa.left - 24));
+    winH = std::min(winH, static_cast<int>(wa.bottom - wa.top - 24));
     int x = wa.left + ((wa.right - wa.left) - winW) / 2;
     int y = wa.top + ((wa.bottom - wa.top) - winH) / 2;
 
@@ -170,26 +203,25 @@ bool StudioWindow::create(HINSTANCE hInst, bool smokeTest) {
         nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
 
-    // Enable Windows 11 DWM rounded corners & dark backdrop preference
     BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    DWORD corner = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(hwnd_, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+    DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark));
+    DWORD corner = 2;
+    DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
 
-    // Native dark-styled EDIT box for Wallpaper Title
-    titleBgBrush_ = CreateSolidBrush(RGB(18, 24, 34));
+    titleBgBrush_ = CreateSolidBrush(RGB(16, 23, 34));
     titleFont_ = CreateFontW(static_cast<int>(-13 * dpiScale_), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                              DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     titleEdit_ = CreateWindowExW(
         0, L"EDIT", wallpaperTitle_.c_str(),
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        0, 0, 200, 24, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TITLE_EDIT)), hInst, nullptr);
+        0, 0, 200, 22, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TITLE_EDIT)), hInst, nullptr);
     SendMessageW(titleEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont_), TRUE);
     updateTitleEditRect();
 
     loadProceduralDemo();
-    SetTimer(hwnd_, TIMER_ANIM, 33, nullptr);
+    // Gentle 100ms preview playback tick (background is pre-cached, zero CPU lag!)
+    SetTimer(hwnd_, TIMER_ANIM, 100, nullptr);
     return true;
 }
 
@@ -199,24 +231,34 @@ void StudioWindow::show() {
     UpdateWindow(hwnd_);
 }
 
+void StudioWindow::freeGdiResources() {
+    origBmp_.reset();
+    asciiBmp_.reset();
+    if (backDc_) { DeleteDC(backDc_); backDc_ = nullptr; }
+    if (backBmp_) { DeleteObject(backBmp_); backBmp_ = nullptr; }
+    backW_ = backH_ = 0;
+
+    if (bgCacheDc_) { DeleteDC(bgCacheDc_); bgCacheDc_ = nullptr; }
+    if (bgCacheBmp_) { DeleteObject(bgCacheBmp_); bgCacheBmp_ = nullptr; }
+    bgCacheW_ = bgCacheH_ = 0;
+}
+
 void StudioWindow::shutdown() {
     shuttingDown_.store(true);
     cancelRender_.store(true);
     if (hwnd_) KillTimer(hwnd_, TIMER_ANIM);
     if (loadThread_.joinable()) loadThread_.join();
     if (renderThread_.joinable()) renderThread_.join();
-    origBmp_.reset();
-    asciiBmp_.reset();
-    bgQuarterBmp_.reset();
+    freeGdiResources();
     if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
     if (titleBgBrush_) { DeleteObject(titleBgBrush_); titleBgBrush_ = nullptr; }
 }
 
 void StudioWindow::loadProceduralDemo() {
-    // Generate 16 lush high-contrast demo frames (neon glowing torus/wave/horizon grid)
     std::lock_guard<std::mutex> lk(mu_);
     isProceduralDemo_ = true;
     previewFrames_.clear();
+    previewSmallCache_.clear();
     previewIdx_ = 0;
 
     for (int f = 0; f < 16; ++f) {
@@ -247,6 +289,7 @@ void StudioWindow::loadProceduralDemo() {
         }
         previewFrames_.push_back(std::move(fr));
     }
+    previewDownsampledDirty_ = true;
     invalidatePreview();
 }
 
@@ -254,113 +297,132 @@ void StudioWindow::updateTitleEditRect() {
     if (!hwnd_ || !titleEdit_) return;
     RECT cr{};
     GetClientRect(hwnd_, &cr);
+    LayoutMetrics m = computeLayout(cr.right - cr.left, cr.bottom - cr.top);
     float s = dpiScale_;
-    float rightW = 396.0f * s;
-    float leftW = (cr.right - cr.left) - rightW - 24.0f * s;
-    float x = 22.0f * s + 136.0f * s;
-    float w = std::max(140.0f * s, leftW - 280.0f * s);
-    float y = 74.0f * s;
-    float h = 24.0f * s;
-    MoveWindow(titleEdit_, static_cast<int>(x), static_cast<int>(y), static_cast<int>(w), static_cast<int>(h), TRUE);
+    int ex = static_cast<int>(m.titleBoxX + 10.0f * s);
+    int ew = static_cast<int>(std::max(40.0f * s, m.titleBoxW - 20.0f * s));
+    int eh = static_cast<int>(20.0f * s);
+    int ey = static_cast<int>(m.titleBarTop + (m.titleBarH - eh) * 0.5f);
+    MoveWindow(titleEdit_, ex, ey, ew, eh, TRUE);
+}
+
+void StudioWindow::ensureBackbuffers(HDC refDc, int w, int h) {
+    if (w != backW_ || h != backH_) {
+        if (backDc_) DeleteDC(backDc_);
+        if (backBmp_) DeleteObject(backBmp_);
+        backDc_ = CreateCompatibleDC(refDc);
+        backBmp_ = CreateCompatibleBitmap(refDc, w, h);
+        SelectObject(backDc_, backBmp_);
+        backW_ = w;
+        backH_ = h;
+    }
+    if (w != bgCacheW_ || h != bgCacheH_) {
+        rebuildStaticBgCache(refDc, w, h);
+    }
+}
+
+void StudioWindow::rebuildStaticBgCache(HDC refDc, int w, int h) {
+    if (bgCacheDc_) DeleteDC(bgCacheDc_);
+    if (bgCacheBmp_) DeleteObject(bgCacheBmp_);
+    bgCacheDc_ = CreateCompatibleDC(refDc);
+    bgCacheBmp_ = CreateCompatibleBitmap(refDc, w, h);
+    SelectObject(bgCacheDc_, bgCacheBmp_);
+    bgCacheW_ = w;
+    bgCacheH_ = h;
+
+    int qw = std::max(64, w / 4);
+    int qh = std::max(64, h / 4);
+    std::vector<uint32_t> qpix(static_cast<size_t>(qw) * qh);
+    for (int y = 0; y < qh; ++y) {
+        float ny = static_cast<float>(y) / qh;
+        for (int x = 0; x < qw; ++x) {
+            float nx = static_cast<float>(x) / qw;
+            float w1 = 0.5f + 0.5f * std::sin(nx * 2.9f + std::cos(ny * 2.2f));
+            float e1 = std::exp(-((nx - 0.16f) * (nx - 0.16f) + (ny - 0.18f) * (ny - 0.18f)) * 4.8f);
+            float e2 = std::exp(-((nx - 0.86f) * (nx - 0.86f) + (ny - 0.82f) * (ny - 0.82f)) * 4.2f);
+            int r = static_cast<int>(10 + 9 * w1 + 22 * e2);
+            int g = static_cast<int>(13 + 17 * w1 + 40 * e1 + 12 * e2);
+            int b = static_cast<int>(19 + 22 * w1 + 32 * e1 + 46 * e2);
+            qpix[static_cast<size_t>(y) * qw + x] =
+                (0xFFu << 24) | (std::clamp(r, 0, 255) << 16) | (std::clamp(g, 0, 255) << 8) | std::clamp(b, 0, 255);
+        }
+    }
+
+    Gdiplus::Bitmap qBmp(qw, qh, qw * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(qpix.data()));
+    Gdiplus::Graphics g(bgCacheDc_);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+    g.DrawImage(&qBmp, Gdiplus::Rect(0, 0, w, h), 0, 0, qw, qh, Gdiplus::UnitPixel);
+
+    // Subtle crisp dot matrix along window outer background for high-tech studio aesthetic
+    Gdiplus::SolidBrush dotBr(argb(18, 120, 238, 200));
+    int step = static_cast<int>(28 * dpiScale_);
+    for (int y = step; y < h; y += step) {
+        for (int x = step; x < w; x += step) {
+            g.FillRectangle(&dotBr, x, y, 1, 1);
+        }
+    }
 }
 
 void StudioWindow::ensurePreviewRendered() {
-    if (previewFrames_.empty()) return;
     if (atlasDirty_) {
         AsciiConfig prevCfg = cfg_;
-        // Scale preview cell size proportionally so preview density matches selected final output!
         int outW = 1920, outH = 1080;
         resolveOutputDims(cfg_, mediaInfo_, outW, outH);
         float ratio = static_cast<float>(kPrevW) / static_cast<float>(std::max(640, outW));
         prevCfg.cellHeight = std::max(7, static_cast<int>(std::round(cfg_.cellHeight * ratio * 1.45f)));
         previewAtlas_ = af::render::buildGlyphAtlas(prevCfg);
         atlasDirty_ = false;
+        previewDownsampledDirty_ = true;
         previewDirty_ = true;
-    }
-
-    if (!previewDirty_) return;
-
-    std::vector<uint8_t> srcFrame;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (previewFrames_.empty()) return;
-        size_t idx = std::min(previewIdx_, previewFrames_.size() - 1);
-        srcFrame = previewFrames_[idx];
     }
 
     int cols = std::max(16, kPrevW / std::max(4, previewAtlas_.cellW));
     int rows = std::max(12, kPrevH / std::max(6, previewAtlas_.cellH));
 
-    previewCellRgb_.resize(static_cast<size_t>(cols) * rows * 3);
-    downsampleAreaRgb(srcFrame.data(), kPrevW, kPrevH, previewCellRgb_.data(), cols, rows);
+    std::vector<uint8_t> srcFrame;
+    std::vector<uint8_t> smallFrame;
+    size_t idx = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (previewFrames_.empty()) return;
+        idx = std::min(previewIdx_, previewFrames_.size() - 1);
+
+        if (previewDownsampledDirty_ || previewSmallCache_.size() != previewFrames_.size()) {
+            previewSmallCache_.resize(previewFrames_.size());
+            for (size_t i = 0; i < previewFrames_.size(); ++i) {
+                previewSmallCache_[i].resize(static_cast<size_t>(cols) * rows * 3);
+                downsampleAreaRgb(previewFrames_[i].data(), kPrevW, kPrevH, previewSmallCache_[i].data(), cols, rows);
+            }
+            previewDownsampledDirty_ = false;
+            previewDirty_ = true;
+        }
+        if (!previewDirty_) return;
+        srcFrame = previewFrames_[idx];
+        smallFrame = previewSmallCache_[idx];
+    }
 
     previewAsciiRgb_.resize(static_cast<size_t>(kPrevW) * kPrevH * 3);
-    af::render::renderAsciiFrameRgb24(previewAtlas_, cfg_, previewCellRgb_.data(), cols, rows, previewAsciiRgb_.data(), kPrevW, kPrevH);
+    af::render::renderAsciiFrameRgb24(previewAtlas_, cfg_, smallFrame.data(), cols, rows, previewAsciiRgb_.data(), kPrevW, kPrevH);
 
-    previewOrigBgra_.resize(static_cast<size_t>(kPrevW) * kPrevH * 4);
-    previewAsciiBgra_.resize(static_cast<size_t>(kPrevW) * kPrevH * 4);
+    if (previewOrigBgra_.size() != static_cast<size_t>(kPrevW) * kPrevH * 4) {
+        previewOrigBgra_.resize(static_cast<size_t>(kPrevW) * kPrevH * 4);
+        origBmp_.reset();
+    }
+    if (previewAsciiBgra_.size() != static_cast<size_t>(kPrevW) * kPrevH * 4) {
+        previewAsciiBgra_.resize(static_cast<size_t>(kPrevW) * kPrevH * 4);
+        asciiBmp_.reset();
+    }
     af::render::rgb24ToBgra32(srcFrame.data(), previewOrigBgra_.data(), kPrevW, kPrevH);
     af::render::rgb24ToBgra32(previewAsciiRgb_.data(), previewAsciiBgra_.data(), kPrevW, kPrevH);
 
-    origBmp_ = std::make_unique<Gdiplus::Bitmap>(kPrevW, kPrevH, kPrevW * 4, PixelFormat32bppARGB, previewOrigBgra_.data());
-    asciiBmp_ = std::make_unique<Gdiplus::Bitmap>(kPrevW, kPrevH, kPrevW * 4, PixelFormat32bppARGB, previewAsciiBgra_.data());
+    if (!origBmp_) {
+        origBmp_ = std::make_unique<Gdiplus::Bitmap>(kPrevW, kPrevH, kPrevW * 4, PixelFormat32bppARGB, previewOrigBgra_.data());
+    }
+    if (!asciiBmp_) {
+        asciiBmp_ = std::make_unique<Gdiplus::Bitmap>(kPrevW, kPrevH, kPrevW * 4, PixelFormat32bppARGB, previewAsciiBgra_.data());
+    }
     previewDirty_ = false;
-}
-
-void StudioWindow::rebuildAmbientCache(int w, int h) {
-    int qw = std::max(64, w / 4);
-    int qh = std::max(64, h / 4);
-    if (qw != bgQWidth_ || qh != bgQHeight_) {
-        bgQWidth_ = qw;
-        bgQHeight_ = qh;
-        bgPixels_.assign(static_cast<size_t>(qw) * qh, 0);
-        bgQuarterBmp_ = std::make_unique<Gdiplus::Bitmap>(qw, qh, qw * 4, PixelFormat32bppARGB,
-                                                          reinterpret_cast<BYTE*>(bgPixels_.data()));
-        bgLastPhase_ = -1.0f;
-    }
-    if (std::fabs(bgPhase_ - bgLastPhase_) < 0.015f) return;
-    bgLastPhase_ = bgPhase_;
-
-    for (int y = 0; y < qh; ++y) {
-        float ny = static_cast<float>(y) / qh;
-        for (int x = 0; x < qw; ++x) {
-            float nx = static_cast<float>(x) / qw;
-            float w1 = 0.5f + 0.5f * std::sin(nx * 3.1f + bgPhase_ * 0.9f + std::cos(ny * 2.4f - bgPhase_ * 0.6f));
-            float w2 = 0.5f + 0.5f * std::cos(ny * 2.8f - nx * 2.1f + bgPhase_ * 0.7f);
-            float e1 = std::exp(-((nx - 0.18f - 0.08f * std::sin(bgPhase_)) * (nx - 0.18f - 0.08f * std::sin(bgPhase_)) +
-                                  (ny - 0.22f) * (ny - 0.22f)) * 5.2f);
-            float e2 = std::exp(-((nx - 0.84f) * (nx - 0.84f) +
-                                  (ny - 0.78f + 0.08f * std::cos(bgPhase_ * 0.8f)) * (ny - 0.78f + 0.08f * std::cos(bgPhase_ * 0.8f))) * 4.6f);
-
-            int r = static_cast<int>(10 + 10 * w1 + 24 * e2);
-            int g = static_cast<int>(13 + 18 * w1 + 42 * e1 + 14 * w2);
-            int b = static_cast<int>(19 + 24 * w2 + 34 * e1 + 48 * e2);
-            bgPixels_[static_cast<size_t>(y) * qw + x] =
-                (0xFFu << 24) | (std::clamp(r, 0, 255) << 16) | (std::clamp(g, 0, 255) << 8) | std::clamp(b, 0, 255);
-        }
-    }
-}
-
-void StudioWindow::paintBackground(Gdiplus::Graphics& g, int w, int h) {
-    rebuildAmbientCache(w, h);
-    if (bgQuarterBmp_) {
-        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-        g.DrawImage(bgQuarterBmp_.get(), Gdiplus::Rect(0, 0, w, h), 0, 0, bgQWidth_, bgQHeight_, Gdiplus::UnitPixel);
-    } else {
-        g.Clear(argb(255, 10, 14, 20));
-    }
-
-    // Ultra-subtle ambient floating ASCII sparks along top & right periphery
-    Gdiplus::Font fTiny(L"Consolas", 11.0f * dpiScale_, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    const wchar_t* glyphs = L"#*+:=.~>@";
-    for (int i = 0; i < 14; ++i) {
-        float px = std::fmod(static_cast<float>(i * 197 + 40), static_cast<float>(w));
-        float py = std::fmod(static_cast<float>(i * 131 + bgPhase_ * 22.0f), static_cast<float>(h));
-        uint8_t al = static_cast<uint8_t>(10 + 8 * std::sin(bgPhase_ * 1.4f + i));
-        Gdiplus::SolidBrush sb(argb(al, 80, 238, 192));
-        wchar_t ch[2]{glyphs[i % 9], 0};
-        g.DrawString(ch, 1, &fTiny, Gdiplus::PointF(px, py), &sb);
-    }
 }
 
 void StudioWindow::paint(HDC hdc) {
@@ -369,18 +431,17 @@ void StudioWindow::paint(HDC hdc) {
     int w = std::max(1, static_cast<int>(cr.right - cr.left));
     int h = std::max(1, static_cast<int>(cr.bottom - cr.top));
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    ensureBackbuffers(hdc, w, h);
+    BitBlt(backDc_, 0, 0, w, h, bgCacheDc_, 0, 0, SRCCOPY);
 
     {
-        Gdiplus::Graphics g(memDc);
+        Gdiplus::Graphics g(backDc_);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
         hits_.clear();
         const float s = dpiScale_;
-        paintBackground(g, w, h);
+        const LayoutMetrics m = computeLayout(w, h);
         ensurePreviewRendered();
 
         auto addHit = [&](const Gdiplus::RectF& r, HitAction act, int param = 0, float vmin = 0.0f, float vmax = 1.0f) -> int {
@@ -392,42 +453,42 @@ void StudioWindow::paint(HDC hdc) {
         const Gdiplus::Color cAccent = argb(255, 62, 232, 181);
         const Gdiplus::Color cCyan = argb(255, 56, 189, 248);
         const Gdiplus::Color cText = argb(255, 240, 245, 250);
-        const Gdiplus::Color cMuted = argb(255, 148, 162, 178);
-        const Gdiplus::Color cGlass = argb(196, 17, 22, 31);
-        const Gdiplus::Color cBorder = argb(46, 255, 255, 255);
+        const Gdiplus::Color cMuted = argb(255, 148, 164, 180);
+        const Gdiplus::Color cGlass = argb(214, 16, 21, 30);
+        const Gdiplus::Color cSubGlass = argb(228, 16, 23, 34);
+        const Gdiplus::Color cBorder = argb(40, 255, 255, 255);
 
         Gdiplus::Font fLogo(L"Segoe UI", 16.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fH2(L"Segoe UI", 13.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fCap(L"Segoe UI", 10.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fBody(L"Segoe UI", 12.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font fSmall(L"Segoe UI", 11.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font fMono(L"Consolas", 11.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-        Gdiplus::StringFormat sfL; sfL.SetAlignment(Gdiplus::StringAlignmentNear); sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::StringFormat sfC; sfC.SetAlignment(Gdiplus::StringAlignmentCenter); sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::StringFormat sfR; sfR.SetAlignment(Gdiplus::StringAlignmentFar); sfR.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::StringFormat sfL; sfL.SetAlignment(Gdiplus::StringAlignmentNear); sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter); sfL.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter); sfL.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::StringFormat sfC; sfC.SetAlignment(Gdiplus::StringAlignmentCenter); sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter); sfC.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter); sfC.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::StringFormat sfR; sfR.SetAlignment(Gdiplus::StringAlignmentFar); sfR.SetLineAlignment(Gdiplus::StringAlignmentCenter); sfR.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter); sfR.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-        Gdiplus::SolidBrush brText(cText), brMuted(cMuted), brAccent(cAccent);
+        Gdiplus::SolidBrush brText(cText), brMuted(cMuted), brAccent(cAccent), brDark(argb(255, 10, 14, 20));
 
         // =====================================================================
-        // 1. TOP CUSTOM TITLEBAR (54px)
+        // 1. TOP CUSTOM TITLEBAR (56px, dynamically sized status pills)
         // =====================================================================
-        Gdiplus::RectF badgeR(16.0f * s, 12.0f * s, 30.0f * s, 30.0f * s);
+        Gdiplus::RectF badgeR(18.0f * s, 12.0f * s, 32.0f * s, 32.0f * s);
         Gdiplus::LinearGradientBrush brLogo(badgeR, cAccent, cCyan, 45.0f);
         fillRoundRect(g, brLogo, badgeR, 8.0f * s);
-        Gdiplus::SolidBrush brDark(argb(255, 10, 14, 20));
         g.DrawString(L">_", -1, &fMono, badgeR, &sfC, &brDark);
-        g.DrawString(L"AsciiForge", -1, &fLogo, Gdiplus::RectF(54.0f * s, 10.0f * s, 130.0f * s, 26.0f * s), &sfL, &brText);
-        g.DrawString(L"Wallpaper Engine ASCII Studio", -1, &fSmall, Gdiplus::RectF(54.0f * s, 30.0f * s, 220.0f * s, 18.0f * s), &sfL, &brMuted);
+        g.DrawString(L"AsciiForge", -1, &fLogo, Gdiplus::RectF(58.0f * s, 10.0f * s, 130.0f * s, 24.0f * s), &sfL, &brText);
+        g.DrawString(L"Wallpaper Engine ASCII Studio", -1, &fSmall, Gdiplus::RectF(58.0f * s, 31.0f * s, 240.0f * s, 16.0f * s), &sfL, &brMuted);
 
-        // Window controls on far right
-        float wcX = w - 120.0f * s;
+        float wcX = w - 122.0f * s;
         for (int b = 0; b < 3; ++b) {
-            Gdiplus::RectF br(wcX + b * 36.0f * s, 12.0f * s, 30.0f * s, 28.0f * s);
+            Gdiplus::RectF br(wcX + b * 36.0f * s, 13.0f * s, 30.0f * s, 28.0f * s);
             HitAction act = (b == 0) ? HitAction::TitleMinimize : (b == 1 ? HitAction::TitleMaximize : HitAction::TitleClose);
             int hi = addHit(br, act);
             bool hov = (hoverIdx_ == hi);
             if (hov) {
-                Gdiplus::SolidBrush hb(b == 2 ? argb(210, 239, 68, 68) : argb(40, 255, 255, 255));
+                Gdiplus::SolidBrush hb(b == 2 ? argb(220, 239, 68, 68) : argb(40, 255, 255, 255));
                 fillRoundRect(g, hb, br, 7.0f * s);
             }
             const wchar_t* sym = (b == 0) ? L"—" : (b == 1 ? L"□" : L"✕");
@@ -435,78 +496,69 @@ void StudioWindow::paint(HDC hdc) {
             g.DrawString(sym, -1, &fBody, br, &sfC, &sb);
         }
 
-        // Status Pills (WE, FFmpeg, Lang)
-        float pillRight = wcX - 14.0f * s;
-        auto drawPill = [&](float pw, const std::wstring& txt, Gdiplus::Color col, HitAction act) {
+        float pillRight = wcX - 16.0f * s;
+        auto drawPill = [&](const std::wstring& txt, Gdiplus::Color col, HitAction act) {
+            Gdiplus::RectF mb{};
+            g.MeasureString(txt.c_str(), -1, &fSmall, Gdiplus::PointF(0, 0), &mb);
+            float pw = mb.Width + 24.0f * s;
             pillRight -= pw;
             Gdiplus::RectF pr(pillRight, 14.0f * s, pw, 26.0f * s);
             int hi = addHit(pr, act);
             bool hov = (hoverIdx_ == hi);
-            Gdiplus::SolidBrush fill(argb(hov ? 44 : 26, col.GetR(), col.GetG(), col.GetB()));
-            fillRoundRect(g, fill, pr, 13.0f * s);
-            Gdiplus::Pen pen(argb(95, col.GetR(), col.GetG(), col.GetB()), 1.0f);
-            drawRoundRect(g, pen, pr, 13.0f * s);
+            fillRoundRect(g, Gdiplus::SolidBrush(argb(hov ? 48 : 26, col.GetR(), col.GetG(), col.GetB())), pr, 13.0f * s);
+            drawRoundRect(g, Gdiplus::Pen(argb(100, col.GetR(), col.GetG(), col.GetB()), 1.0f), pr, 13.0f * s);
             Gdiplus::SolidBrush tb(col);
             g.DrawString(txt.c_str(), -1, &fSmall, pr, &sfC, &tb);
             pillRight -= 8.0f * s;
         };
-        drawPill(46.0f * s, langRu_ ? L"RU" : L"EN", cText, HitAction::ToggleLang);
-        drawPill(118.0f * s, ff_.valid ? L"● FFmpeg OK" : tr(L"⬇ Установить FFmpeg", L"⬇ Install FFmpeg"),
+        drawPill(langRu_ ? L"RU" : L"EN", cText, HitAction::ToggleLang);
+        drawPill(ff_.valid ? L"● FFmpeg OK" : tr(L"↓ Установить FFmpeg", L"↓ Install FFmpeg"),
                  ff_.valid ? cAccent : argb(255, 248, 113, 113), HitAction::InstallFfmpeg);
-        drawPill(178.0f * s,
-                 we_.found ? (tr(L"● Wallpaper Engine ✓", L"● Wallpaper Engine ✓"))
-                           : tr(L"📁 Найти Wallpaper Engine", L"📁 Locate Wallpaper Engine"),
+        drawPill(we_.found ? tr(L"● Wallpaper Engine ✓", L"● Wallpaper Engine ✓")
+                           : tr(L"◈ Указать Wallpaper Engine", L"◈ Locate Wallpaper Engine"),
                  we_.found ? cCyan : argb(255, 251, 191, 36), HitAction::BrowseWeDir);
 
-        // Subtle separator
-        Gdiplus::Pen sepPen(argb(28, 255, 255, 255), 1.0f);
-        g.DrawLine(&sepPen, 16.0f * s, 54.0f * s, static_cast<float>(w) - 16.0f * s, 54.0f * s);
+        Gdiplus::Pen sepPen(argb(26, 255, 255, 255), 1.0f);
+        g.DrawLine(&sepPen, 18.0f * s, 54.0f * s, static_cast<float>(w) - 18.0f * s, 54.0f * s);
 
         // =====================================================================
-        // 2. LEFT STUDIO WORKSPACE & RIGHT CONTROL DOCK
+        // 2. TOP BAR (Title input + Demo + Open Video — clean non-overlapping!)
         // =====================================================================
-        const float rightW = 382.0f * s;
-        const float gap = 14.0f * s;
-        const float leftX = 16.0f * s;
-        const float leftW = std::max(460.0f * s, static_cast<float>(w) - rightW - leftX - gap - 16.0f * s);
-        const float rightX = leftX + leftW + gap;
-        const float bodyTop = 64.0f * s;
-        const float bodyH = static_cast<float>(h) - bodyTop - 16.0f * s;
-
-        // Top Bar inside Left Workspace (Title input + Video open buttons)
-        Gdiplus::RectF topCard(leftX, bodyTop, leftW, 44.0f * s);
+        Gdiplus::RectF topCard(m.leftX, m.titleBarTop, m.leftW, m.titleBarH);
         fillRoundRect(g, Gdiplus::SolidBrush(cGlass), topCard, 12.0f * s);
         drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), topCard, 12.0f * s);
-        g.DrawString(tr(L"Название обоев:", L"Title:").c_str(), -1, &fSmall,
-                     Gdiplus::RectF(leftX + 12.0f * s, bodyTop, 116.0f * s, 44.0f * s), &sfL, &brMuted);
 
-        // Demo + Open Video buttons on right of top card
-        Gdiplus::RectF openBtnR(leftX + leftW - 142.0f * s, bodyTop + 7.0f * s, 132.0f * s, 30.0f * s);
-        int openHi = addHit(openBtnR, HitAction::OpenVideo);
-        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == openHi ? argb(65, 56, 189, 248) : argb(38, 56, 189, 248)), openBtnR, 8.0f * s);
-        drawRoundRect(g, Gdiplus::Pen(argb(120, 56, 189, 248), 1.0f), openBtnR, 8.0f * s);
-        g.DrawString(tr(L"📂 Выбрать видео", L"📂 Open Video").c_str(), -1, &fSmall, openBtnR, &sfC, &brText);
+        g.DrawString(tr(L"Название:", L"Title:").c_str(), -1, &fSmall,
+                     Gdiplus::RectF(m.labelX, m.titleBarTop, m.labelW, m.titleBarH), &sfL, &brMuted);
 
-        Gdiplus::RectF demoBtnR(openBtnR.X - 96.0f * s, bodyTop + 7.0f * s, 88.0f * s, 30.0f * s);
+        // Recessed box strictly around titleEdit_
+        Gdiplus::RectF titleBoxR(m.titleBoxX, m.titleBarTop + 8.0f * s, m.titleBoxW, m.titleBarH - 16.0f * s);
+        fillRoundRect(g, Gdiplus::SolidBrush(cSubGlass), titleBoxR, 8.0f * s);
+        drawRoundRect(g, Gdiplus::Pen(argb(48, 255, 255, 255), 1.0f), titleBoxR, 8.0f * s);
+
+        Gdiplus::RectF demoBtnR(m.demoBtnX, m.titleBarTop + 8.0f * s, m.demoBtnW, m.titleBarH - 16.0f * s);
         int demoHi = addHit(demoBtnR, HitAction::DemoPreview);
-        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == demoHi ? argb(40, 255, 255, 255) : argb(20, 255, 255, 255)), demoBtnR, 8.0f * s);
+        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == demoHi ? argb(42, 255, 255, 255) : argb(20, 255, 255, 255)), demoBtnR, 8.0f * s);
+        drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), demoBtnR, 8.0f * s);
         g.DrawString(tr(L"✦ Демо", L"✦ Demo").c_str(), -1, &fSmall, demoBtnR, &sfC, &brMuted);
+
+        Gdiplus::RectF openBtnR(m.openBtnX, m.titleBarTop + 8.0f * s, m.openBtnW, m.titleBarH - 16.0f * s);
+        int openHi = addHit(openBtnR, HitAction::OpenVideo);
+        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == openHi ? argb(65, 56, 189, 248) : argb(36, 56, 189, 248)), openBtnR, 8.0f * s);
+        drawRoundRect(g, Gdiplus::Pen(argb(125, 56, 189, 248), 1.0f), openBtnR, 8.0f * s);
+        g.DrawString(tr(L"+ Выбрать видео", L"+ Open Video").c_str(), -1, &fSmall, openBtnR, &sfC, &brText);
 
         // =====================================================================
         // 3. INTERACTIVE SPLIT-COMPARE PREVIEW VIEWPORT
         // =====================================================================
-        const float footerH = 104.0f * s;
-        const float prevCardY = bodyTop + 54.0f * s;
-        const float prevCardH = std::max(240.0f * s, bodyH - 54.0f * s - footerH - 12.0f * s);
-        Gdiplus::RectF prevCard(leftX, prevCardY, leftW, prevCardH);
+        Gdiplus::RectF prevCard(m.leftX, m.prevCardY, m.leftW, m.prevCardH);
         fillRoundRect(g, Gdiplus::SolidBrush(cGlass), prevCard, 14.0f * s);
         drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), prevCard, 14.0f * s);
 
-        // 16:9 viewport centered inside prevCard
-        const float pad = 12.0f * s;
-        const float ctrlBarH = 38.0f * s;
-        float availW = prevCard.Width - pad * 2;
-        float availH = prevCard.Height - pad * 2 - ctrlBarH;
+        const float pad = 14.0f * s;
+        const float ctrlBarH = 40.0f * s;
+        float availW = prevCard.Width - pad * 2.0f;
+        float availH = prevCard.Height - pad * 1.5f - ctrlBarH;
         float vpW = availW;
         float vpH = vpW * (9.0f / 16.0f);
         if (vpH > availH) {
@@ -520,20 +572,16 @@ void StudioWindow::paint(HDC hdc) {
         if (origBmp_ && asciiBmp_) {
             float splitX = vpX + vpW * std::clamp(splitRatio_, 0.0f, 1.0f);
 
-            // Draw right side (Full ASCII output) clipped cleanly
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
             g.SetClip(Gdiplus::RectF(splitX, vpY, (vpX + vpW) - splitX, vpH));
             g.DrawImage(asciiBmp_.get(), viewportRect_, 0.0f, 0.0f, static_cast<float>(kPrevW), static_cast<float>(kPrevH), Gdiplus::UnitPixel);
 
-            // Draw left side (Original video)
             g.SetClip(Gdiplus::RectF(vpX, vpY, splitX - vpX, vpH));
             g.DrawImage(origBmp_.get(), viewportRect_, 0.0f, 0.0f, static_cast<float>(kPrevW), static_cast<float>(kPrevH), Gdiplus::UnitPixel);
             g.ResetClip();
 
-            // Viewport border
             drawRoundRect(g, Gdiplus::Pen(argb(70, 255, 255, 255), 1.0f), viewportRect_, 6.0f * s);
 
-            // Split divider line & draggable handle
             Gdiplus::Pen divPen(cAccent, 2.0f);
             g.DrawLine(&divPen, splitX, vpY, splitX, vpY + vpH);
             Gdiplus::RectF handleR(splitX - 14.0f * s, vpY + vpH * 0.5f - 18.0f * s, 28.0f * s, 36.0f * s);
@@ -542,21 +590,20 @@ void StudioWindow::paint(HDC hdc) {
             drawRoundRect(g, Gdiplus::Pen(cAccent, 1.5f), handleR, 10.0f * s);
             g.DrawString(L"⇄", -1, &fBody, handleR, &sfC, &brAccent);
 
-            // Side badges ("Original" vs "ASCII Preview")
-            Gdiplus::RectF bLeft(vpX + 10.0f * s, vpY + 10.0f * s, 96.0f * s, 22.0f * s);
-            fillRoundRect(g, Gdiplus::SolidBrush(argb(175, 10, 14, 20)), bLeft, 6.0f * s);
+            Gdiplus::RectF bLeft(vpX + 10.0f * s, vpY + 10.0f * s, 88.0f * s, 22.0f * s);
+            fillRoundRect(g, Gdiplus::SolidBrush(argb(185, 10, 14, 20)), bLeft, 6.0f * s);
             g.DrawString(isProceduralDemo_ ? L"DEMO IN" : L"ORIGINAL", -1, &fSmall, bLeft, &sfC, &brMuted);
 
-            Gdiplus::RectF bRight(vpX + vpW - 110.0f * s, vpY + 10.0f * s, 100.0f * s, 22.0f * s);
-            fillRoundRect(g, Gdiplus::SolidBrush(argb(175, 10, 14, 20)), bRight, 6.0f * s);
+            Gdiplus::RectF bRight(vpX + vpW - 106.0f * s, vpY + 10.0f * s, 96.0f * s, 22.0f * s);
+            fillRoundRect(g, Gdiplus::SolidBrush(argb(185, 10, 14, 20)), bRight, 6.0f * s);
             g.DrawString(L"ASCII OUTPUT", -1, &fSmall, bRight, &sfC, &brAccent);
         }
 
-        // Preview Control Strip (Play/Pause, Scrubber, Media Meta)
+        // Control strip inside bottom of Preview Card
         float cbY = prevCard.Y + prevCard.Height - ctrlBarH;
-        Gdiplus::RectF playR(prevCard.X + 14.0f * s, cbY + 4.0f * s, 32.0f * s, 26.0f * s);
+        Gdiplus::RectF playR(prevCard.X + 14.0f * s, cbY + 6.0f * s, 32.0f * s, 26.0f * s);
         int playHi = addHit(playR, HitAction::PlayPause);
-        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == playHi ? argb(50, 62, 232, 181) : argb(26, 255, 255, 255)), playR, 7.0f * s);
+        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == playHi ? argb(52, 62, 232, 181) : argb(26, 255, 255, 255)), playR, 7.0f * s);
         g.DrawString(playingPreview_ ? L"⏸" : L"▶", -1, &fSmall, playR, &sfC, &brText);
 
         std::wstring metaTxt;
@@ -566,19 +613,19 @@ void StudioWindow::paint(HDC hdc) {
                        formatDuration(mediaInfo_.durationSec).c_str());
             metaTxt = mb;
         } else {
-            metaTxt = tr(L"Перетащите .mp4 / .mov / .mkv / .gif в окно", L"Drag & drop .mp4 / .mov / .mkv / .gif here");
+            metaTxt = tr(L"Перетащите видео в окно", L"Drag & drop video here");
         }
-        float metaW = 240.0f * s;
+        float metaW = 210.0f * s;
         g.DrawString(metaTxt.c_str(), -1, &fSmall,
-                     Gdiplus::RectF(prevCard.X + prevCard.Width - metaW - 14.0f * s, cbY, metaW, ctrlBarH - 6.0f * s), &sfR, &brMuted);
+                     Gdiplus::RectF(prevCard.X + prevCard.Width - metaW - 14.0f * s, cbY + 2.0f * s, metaW, ctrlBarH - 6.0f * s), &sfR, &brMuted);
 
-        // Timeline Scrubber
-        float scrubX = playR.X + playR.Width + 12.0f * s;
-        float scrubW = std::max(80.0f * s, prevCard.X + prevCard.Width - metaW - 24.0f * s - scrubX);
-        Gdiplus::RectF scrubHit(scrubX, cbY + 4.0f * s, scrubW, 26.0f * s);
+        float scrubX = playR.X + playR.Width + 14.0f * s;
+        float scrubW = std::max(80.0f * s, prevCard.X + prevCard.Width - metaW - 28.0f * s - scrubX);
+        Gdiplus::RectF scrubHit(scrubX, cbY + 6.0f * s, scrubW, 26.0f * s);
         addHit(scrubHit, HitAction::ScrubBar, 0, 0.0f, 1.0f);
-        Gdiplus::RectF trackR(scrubX, cbY + 15.0f * s, scrubW, 4.0f * s);
-        fillRoundRect(g, Gdiplus::SolidBrush(argb(45, 255, 255, 255)), trackR, 2.0f * s);
+        Gdiplus::RectF trackR(scrubX, cbY + 17.0f * s, scrubW, 4.0f * s);
+        fillRoundRect(g, Gdiplus::SolidBrush(argb(42, 255, 255, 255)), trackR, 2.0f * s);
+
         RenderProgress progCopy;
         std::wstring bannerCopy;
         size_t pfCount = 0;
@@ -592,20 +639,18 @@ void StudioWindow::paint(HDC hdc) {
         }
 
         float frac = pfCount > 1 ? static_cast<float>(pfIdx) / static_cast<float>(pfCount - 1) : 0.0f;
-        Gdiplus::RectF fillR(scrubX, cbY + 15.0f * s, std::max(4.0f * s, scrubW * frac), 4.0f * s);
+        Gdiplus::RectF fillR(scrubX, cbY + 17.0f * s, std::max(4.0f * s, scrubW * frac), 4.0f * s);
         fillRoundRect(g, Gdiplus::SolidBrush(cAccent), fillR, 2.0f * s);
         float knobX = scrubX + scrubW * frac;
-        g.FillEllipse(&brAccent, knobX - 5.5f * s, cbY + 11.5f * s, 11.0f * s, 11.0f * s);
+        g.FillEllipse(&brAccent, knobX - 5.5f * s, cbY + 13.5f * s, 11.0f * s, 11.0f * s);
 
         // =====================================================================
         // 4. BOTTOM ACTION & RENDER PROGRESS DOCK
         // =====================================================================
-        float actY = prevCardY + prevCardH + 10.0f * s;
-        Gdiplus::RectF actCard(leftX, actY, leftW, footerH);
+        Gdiplus::RectF actCard(m.leftX, m.actY, m.leftW, m.actH);
         fillRoundRect(g, Gdiplus::SolidBrush(cGlass), actCard, 14.0f * s);
         drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), actCard, 14.0f * s);
 
-        // Top progress / status row inside action dock
         std::wstring statusLine = bannerCopy;
         float pctDone = 0.0f;
         if (rendering_.load() && progCopy.totalFrames > 0) {
@@ -620,11 +665,10 @@ void StudioWindow::paint(HDC hdc) {
         }
 
         g.DrawString(statusLine.c_str(), -1, &fSmall,
-                     Gdiplus::RectF(leftX + 14.0f * s, actY + 8.0f * s, leftW - 28.0f * s, 20.0f * s), &sfL,
+                     Gdiplus::RectF(m.leftX + 14.0f * s, m.actY + 8.0f * s, m.leftW - 28.0f * s, 20.0f * s), &sfL,
                      renderOk_ ? &brAccent : &brText);
 
-        // Progress bar track
-        Gdiplus::RectF pTrack(leftX + 14.0f * s, actY + 32.0f * s, leftW - 28.0f * s, 6.0f * s);
+        Gdiplus::RectF pTrack(m.leftX + 14.0f * s, m.actY + 32.0f * s, m.leftW - 28.0f * s, 6.0f * s);
         fillRoundRect(g, Gdiplus::SolidBrush(argb(35, 255, 255, 255)), pTrack, 3.0f * s);
         if (pctDone > 0.005f) {
             Gdiplus::RectF pFill(pTrack.X, pTrack.Y, pTrack.Width * pctDone, pTrack.Height);
@@ -632,12 +676,15 @@ void StudioWindow::paint(HDC hdc) {
             fillRoundRect(g, pg, pFill, 3.0f * s);
         }
 
-        // Action buttons row
-        float btnY = actY + 48.0f * s;
+        float btnY = m.actY + 48.0f * s;
         float btnH = 42.0f * s;
         bool isRend = rendering_.load();
-        float mainBtnW = (!lastProjectDir_.empty() && !isRend) ? (leftW * 0.50f) : (leftW * 0.62f);
-        Gdiplus::RectF mainBtn(leftX + 14.0f * s, btnY, mainBtnW, btnH);
+        bool showFld = (!lastProjectDir_.empty() && !isRend);
+        float fldW = showFld ? (108.0f * s) : 0.0f;
+        float expW = showFld ? (142.0f * s) : (168.0f * s);
+        float mainBtnW = std::max(180.0f * s, m.leftW - 28.0f * s - expW - (showFld ? fldW + 20.0f * s : 10.0f * s));
+
+        Gdiplus::RectF mainBtn(m.leftX + 14.0f * s, btnY, mainBtnW, btnH);
         int mainHi = addHit(mainBtn, HitAction::ApplyToWe);
 
         if (isRend) {
@@ -648,118 +695,108 @@ void StudioWindow::paint(HDC hdc) {
                 hoverIdx_ == mainHi ? argb(255, 76, 245, 194) : cAccent,
                 hoverIdx_ == mainHi ? argb(255, 72, 205, 255) : cCyan, 15.0f);
             fillRoundRect(g, grad, mainBtn, 10.0f * s);
-            g.DrawString(we_.found ? tr(L"⚡ Сгенерировать и поставить в Wallpaper Engine", L"⚡ Generate & Apply to Wallpaper Engine").c_str()
-                                   : tr(L"⚡ Сгенерировать проект Wallpaper Engine", L"⚡ Generate Wallpaper Engine Project").c_str(),
+            g.DrawString(we_.found ? tr(L"⚡ Создать и поставить в WE", L"⚡ Generate & Apply in WE").c_str()
+                                   : tr(L"⚡ Создать проект обоев", L"⚡ Generate WE Project").c_str(),
                          -1, &fH2, mainBtn, &sfC, &brDark);
         }
 
         float secX = mainBtn.X + mainBtn.Width + 10.0f * s;
-        float remW = (leftX + leftW - 14.0f * s) - secX;
-        if (!lastProjectDir_.empty() && !isRend) {
-            float expW = remW * 0.56f;
-            Gdiplus::RectF expBtn(secX, btnY, expW, btnH);
-            int expHi = addHit(expBtn, HitAction::ExportMp4);
-            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == expHi ? argb(46, 255, 255, 255) : argb(26, 255, 255, 255)), expBtn, 10.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), expBtn, 10.0f * s);
-            g.DrawString(tr(L"💾 Экспорт MP4", L"💾 Export MP4").c_str(), -1, &fBody, expBtn, &sfC, &brText);
+        Gdiplus::RectF expBtn(secX, btnY, expW, btnH);
+        int expHi = addHit(expBtn, HitAction::ExportMp4);
+        fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == expHi ? argb(46, 255, 255, 255) : argb(24, 255, 255, 255)), expBtn, 10.0f * s);
+        drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), expBtn, 10.0f * s);
+        g.DrawString(tr(L"↓ Экспорт MP4", L"↓ Export MP4").c_str(), -1, &fBody, expBtn, &sfC, &brText);
 
-            Gdiplus::RectF fldBtn(secX + expW + 8.0f * s, btnY, remW - expW - 8.0f * s, btnH);
+        if (showFld) {
+            Gdiplus::RectF fldBtn(expBtn.X + expBtn.Width + 10.0f * s, btnY, fldW, btnH);
             int fldHi = addHit(fldBtn, HitAction::OpenOutputFolder);
-            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == fldHi ? argb(46, 255, 255, 255) : argb(26, 255, 255, 255)), fldBtn, 10.0f * s);
+            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == fldHi ? argb(46, 255, 255, 255) : argb(24, 255, 255, 255)), fldBtn, 10.0f * s);
             drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), fldBtn, 10.0f * s);
-            g.DrawString(tr(L"📁 Папка", L"📁 Folder").c_str(), -1, &fBody, fldBtn, &sfC, &brText);
-        } else {
-            Gdiplus::RectF expBtn(secX, btnY, remW, btnH);
-            int expHi = addHit(expBtn, HitAction::ExportMp4);
-            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == expHi ? argb(46, 255, 255, 255) : argb(26, 255, 255, 255)), expBtn, 10.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), expBtn, 10.0f * s);
-            g.DrawString(tr(L"💾 Сохранить как MP4", L"💾 Export MP4").c_str(), -1, &fBody, expBtn, &sfC, &brText);
+            g.DrawString(tr(L"↗ Папка", L"↗ Folder").c_str(), -1, &fBody, fldBtn, &sfC, &brText);
         }
 
         // =====================================================================
-        // 5. RIGHT CONTROL DOCK (Presets, Typography, Image, Colors, Output)
+        // 5. RIGHT CONTROL DOCK (Balanced grouped glass sub-cards, zero overlap)
         // =====================================================================
-        Gdiplus::RectF dockR(rightX, bodyTop, rightW, bodyH);
+        Gdiplus::RectF dockR(m.rightX, m.bodyTop, m.rightW, m.bodyH);
         fillRoundRect(g, Gdiplus::SolidBrush(cGlass), dockR, 14.0f * s);
         drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), dockR, 14.0f * s);
 
-        float rx = rightX + 14.0f * s;
-        float rw = rightW - 28.0f * s;
-        float ry = bodyTop + 12.0f * s;
+        float rx = m.rightX + 12.0f * s;
+        float rw = m.rightW - 24.0f * s;
+        float ry = m.bodyTop + 10.0f * s;
+        // Distribute any extra vertical space evenly between the 5 control cards
+        const float minDockContent = 660.0f * s;
+        const float extraPerGap = std::clamp((m.bodyH - minDockContent) / 5.0f, 0.0f, 16.0f * s);
+        const float cardGap = 6.5f * s + extraPerGap;
 
-        // Section 1: Style Presets (2 cols x 3 rows)
-        g.DrawString(tr(L"СТИЛЬ ASCII", L"ASCII STYLE PRESET").c_str(), -1, &fSmall,
-                     Gdiplus::RectF(rx, ry, rw, 16.0f * s), &sfL, &brMuted);
-        ry += 20.0f * s;
-
-        struct PItem { AsciiPreset id; const wchar_t* ru; const wchar_t* en; uint32_t dot1; uint32_t dot2; };
-        static constexpr PItem kPresets[] = {
-            {AsciiPreset::SilverTerminal, L"Silver Term", L"Silver Term", 0x141819, 0xDCE4E6},
-            {AsciiPreset::MatrixPhosphor, L"Matrix Neon", L"Matrix Neon", 0x060D08, 0x35FF78},
-            {AsciiPreset::TrueColorCinema, L"TrueColor",  L"TrueColor",   0x090C11, 0xFF6B6B},
-            {AsciiPreset::CyberNeon,      L"Cyber Duo",   L"Cyber Duo",   0x090C16, 0x2DF0FF},
-            {AsciiPreset::AmberCRT,       L"Amber CRT",   L"Amber CRT",   0x110B05, 0xFFB53D},
-            {AsciiPreset::MinimalInk,     L"Paper Ink",   L"Paper Ink",   0xEAECE8, 0x1A1E21},
+        auto drawSubCard = [&](float ch, const wchar_t* titleRu, const wchar_t* titleEn) -> float {
+            Gdiplus::RectF sr(rx, ry, rw, ch);
+            fillRoundRect(g, Gdiplus::SolidBrush(cSubGlass), sr, 10.0f * s);
+            drawRoundRect(g, Gdiplus::Pen(argb(26, 255, 255, 255), 1.0f), sr, 10.0f * s);
+            g.DrawString(tr(titleRu, titleEn).c_str(), -1, &fCap,
+                         Gdiplus::RectF(rx + 12.0f * s, ry + 6.0f * s, rw - 24.0f * s, 16.0f * s), &sfL, &brMuted);
+            float innerTop = ry + 24.0f * s;
+            ry += ch + cardGap;
+            return innerTop;
         };
-        float pBtnW = (rw - 8.0f * s) * 0.5f;
-        float pBtnH = 30.0f * s;
-        for (int i = 0; i < 6; ++i) {
-            int col = i % 2;
-            int row = i / 2;
-            Gdiplus::RectF pr(rx + col * (pBtnW + 8.0f * s), ry + row * (pBtnH + 6.0f * s), pBtnW, pBtnH);
-            int hi = addHit(pr, HitAction::PresetBtn, static_cast<int>(kPresets[i].id));
-            bool sel = (cfg_.preset == kPresets[i].id);
-            fillRoundRect(g, Gdiplus::SolidBrush(sel ? argb(42, 62, 232, 181) : (hoverIdx_ == hi ? argb(32, 255, 255, 255) : argb(16, 255, 255, 255))), pr, 8.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(sel ? cAccent : argb(30, 255, 255, 255), sel ? 1.5f : 1.0f), pr, 8.0f * s);
-            Gdiplus::SolidBrush d1(rgbColor(kPresets[i].dot1));
-            Gdiplus::SolidBrush d2(rgbColor(kPresets[i].dot2));
-            g.FillEllipse(&d1, pr.X + 8.0f * s, pr.Y + 9.0f * s, 12.0f * s, 12.0f * s);
-            g.FillEllipse(&d2, pr.X + 15.0f * s, pr.Y + 9.0f * s, 12.0f * s, 12.0f * s);
-            Gdiplus::SolidBrush tb(sel ? cText : cMuted);
-            g.DrawString(tr(kPresets[i].ru, kPresets[i].en).c_str(), -1, &fSmall,
-                         Gdiplus::RectF(pr.X + 32.0f * s, pr.Y, pr.Width - 36.0f * s, pr.Height), &sfL, &tb);
-        }
-        ry += 3.0f * (pBtnH + 6.0f * s) + 8.0f * s;
 
-        // Section 2: Charset & Font Cycles
+        const float irx = rx + 10.0f * s;
+        const float irw = rw - 20.0f * s;
+        float pBtnW = (irw - 8.0f * s) * 0.5f;
+
+        // Group 1: Style Presets (3 rows -> 126px)
+        {
+            float iy = drawSubCard(126.0f * s, L"СТИЛЬ ASCII", L"ASCII PRESET");
+            struct PItem { AsciiPreset id; const wchar_t* ru; const wchar_t* en; uint32_t dot1; uint32_t dot2; };
+            static constexpr PItem kPresets[] = {
+                {AsciiPreset::SilverTerminal,  L"Silver Term", L"Silver Term", 0x141819, 0xDCE4E6},
+                {AsciiPreset::MatrixPhosphor,  L"Matrix Neon", L"Matrix Neon", 0x060D08, 0x35FF78},
+                {AsciiPreset::TrueColorCinema, L"TrueColor",   L"TrueColor",   0x090C11, 0xFF6B6B},
+                {AsciiPreset::CyberNeon,       L"Cyber Duo",   L"Cyber Duo",   0x090C16, 0x2DF0FF},
+                {AsciiPreset::AmberCRT,        L"Amber CRT",   L"Amber CRT",   0x110B05, 0xFFB53D},
+                {AsciiPreset::MinimalInk,      L"Paper Ink",   L"Paper Ink",   0xEAECE8, 0x1A1E21},
+            };
+            float pH = 27.0f * s;
+            for (int i = 0; i < 6; ++i) {
+                int col = i % 2;
+                int row = i / 2;
+                Gdiplus::RectF pr(irx + col * (pBtnW + 8.0f * s), iy + row * (pH + 5.0f * s), pBtnW, pH);
+                int hi = addHit(pr, HitAction::PresetBtn, static_cast<int>(kPresets[i].id));
+                bool sel = (cfg_.preset == kPresets[i].id);
+                fillRoundRect(g, Gdiplus::SolidBrush(sel ? argb(42, 62, 232, 181) : (hoverIdx_ == hi ? argb(30, 255, 255, 255) : argb(16, 255, 255, 255))), pr, 8.0f * s);
+                drawRoundRect(g, Gdiplus::Pen(sel ? cAccent : argb(26, 255, 255, 255), sel ? 1.5f : 1.0f), pr, 8.0f * s);
+                Gdiplus::SolidBrush d1(rgbColor(kPresets[i].dot1));
+                Gdiplus::SolidBrush d2(rgbColor(kPresets[i].dot2));
+                g.FillEllipse(&d1, pr.X + 8.0f * s, pr.Y + 7.5f * s, 12.0f * s, 12.0f * s);
+                g.FillEllipse(&d2, pr.X + 15.0f * s, pr.Y + 7.5f * s, 12.0f * s, 12.0f * s);
+                Gdiplus::SolidBrush tb(sel ? cText : cMuted);
+                g.DrawString(tr(kPresets[i].ru, kPresets[i].en).c_str(), -1, &fSmall,
+                             Gdiplus::RectF(pr.X + 32.0f * s, pr.Y, pr.Width - 38.0f * s, pr.Height), &sfL, &tb);
+            }
+        }
+
         auto drawCycleChip = [&](const Gdiplus::RectF& r, const std::wstring& label, const std::wstring& val, HitAction act) {
             int hi = addHit(r, act);
             fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == hi ? argb(32, 255, 255, 255) : argb(18, 255, 255, 255)), r, 8.0f * s);
             drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), r, 8.0f * s);
-            g.DrawString(label.c_str(), -1, &fSmall, Gdiplus::RectF(r.X + 10.0f * s, r.Y, r.Width * 0.48f, r.Height), &sfL, &brMuted);
-            g.DrawString(val.c_str(), -1, &fSmall, Gdiplus::RectF(r.X + r.Width * 0.46f, r.Y, r.Width * 0.54f - 10.0f * s, r.Height), &sfR, &brAccent);
+            g.DrawString(label.c_str(), -1, &fSmall, Gdiplus::RectF(r.X + 9.0f * s, r.Y, r.Width * 0.42f, r.Height), &sfL, &brMuted);
+            g.DrawString(val.c_str(), -1, &fSmall, Gdiplus::RectF(r.X + r.Width * 0.43f, r.Y, r.Width * 0.57f - 9.0f * s, r.Height), &sfR, &brAccent);
         };
 
-        auto charsetLabel = [&]() -> std::wstring {
-            switch (cfg_.charset) {
-                case CharsetPreset::ClassicDense: return L"Classic 42";
-                case CharsetPreset::Bourke70:     return L"Bourke 70";
-                case CharsetPreset::CleanShort:   return L"Minimal 10";
-                case CharsetPreset::BlockShades:  return L"Blocks ░▒▓█";
-                case CharsetPreset::BinaryBits:   return L"Binary 01";
-                case CharsetPreset::Custom:       return L"Custom";
-            }
-            return L"Classic";
-        };
-
-        drawCycleChip(Gdiplus::RectF(rx, ry, pBtnW, 28.0f * s), tr(L"Символы", L"Chars"), charsetLabel(), HitAction::CharsetCycle);
-        drawCycleChip(Gdiplus::RectF(rx + pBtnW + 8.0f * s, ry, pBtnW, 28.0f * s), tr(L"Шрифт", L"Font"), cfg_.fontName, HitAction::FontCycle);
-        ry += 36.0f * s;
-
-        // Section 3: Fine Sliders
-        auto drawSlider = [&](const std::wstring& label, const std::wstring& valStr, float val, float vmin, float vmax, HitAction act) {
-            g.DrawString(label.c_str(), -1, &fSmall, Gdiplus::RectF(rx, ry, rw * 0.65f, 16.0f * s), &sfL, &brMuted);
-            g.DrawString(valStr.c_str(), -1, &fSmall, Gdiplus::RectF(rx + rw * 0.55f, ry, rw * 0.45f, 16.0f * s), &sfR, &brText);
-            ry += 17.0f * s;
-            Gdiplus::RectF hitR(rx, ry, rw, 16.0f * s);
+        auto drawSliderRow = [&](float& sy, const std::wstring& label, const std::wstring& valStr, float val, float vmin, float vmax, HitAction act) {
+            g.DrawString(label.c_str(), -1, &fSmall, Gdiplus::RectF(irx, sy, irw * 0.62f, 15.0f * s), &sfL, &brMuted);
+            g.DrawString(valStr.c_str(), -1, &fSmall, Gdiplus::RectF(irx + irw * 0.52f, sy, irw * 0.48f, 15.0f * s), &sfR, &brText);
+            sy += 16.0f * s;
+            Gdiplus::RectF hitR(irx, sy, irw, 15.0f * s);
             addHit(hitR, act, 0, vmin, vmax);
-            Gdiplus::RectF trk(rx, ry + 6.0f * s, rw, 4.0f * s);
-            fillRoundRect(g, Gdiplus::SolidBrush(argb(38, 255, 255, 255)), trk, 2.0f * s);
+            Gdiplus::RectF trk(irx, sy + 5.5f * s, irw, 4.0f * s);
+            fillRoundRect(g, Gdiplus::SolidBrush(argb(36, 255, 255, 255)), trk, 2.0f * s);
             float t = std::clamp((val - vmin) / std::max(0.0001f, vmax - vmin), 0.0f, 1.0f);
-            Gdiplus::RectF fl(rx, ry + 6.0f * s, std::max(4.0f * s, rw * t), 4.0f * s);
+            Gdiplus::RectF fl(irx, sy + 5.5f * s, std::max(4.0f * s, irw * t), 4.0f * s);
             fillRoundRect(g, Gdiplus::SolidBrush(cAccent), fl, 2.0f * s);
-            g.FillEllipse(&brText, rx + rw * t - 5.5f * s, ry + 2.5f * s, 11.0f * s, 11.0f * s);
-            ry += 22.0f * s;
+            g.FillEllipse(&brText, irx + irw * t - 5.5f * s, sy + 2.0f * s, 11.0f * s, 11.0f * s);
+            sy += 20.0f * s;
         };
 
         int outW = 1920, outH = 1080;
@@ -767,94 +804,155 @@ void StudioWindow::paint(HDC hdc) {
         int gCols = 0, gRows = 0, gCw = 0, gCh = 0;
         af::render::computeGridDims(cfg_, outW, outH, gCols, gRows, gCw, gCh);
 
-        wchar_t buf[64];
-        swprintf_s(buf, L"%d px (%dx%d)", cfg_.cellHeight, gCols, gRows);
-        drawSlider(tr(L"Размер ячейки / Сетка", L"Cell Size / Grid"), buf, static_cast<float>(cfg_.cellHeight), 8.0f, 28.0f, HitAction::SliderCellH);
-
-        swprintf_s(buf, L"%+d%%", static_cast<int>(std::round(cfg_.brightness * 100.0f)));
-        drawSlider(tr(L"Яркость", L"Brightness"), buf, cfg_.brightness, -0.40f, 0.40f, HitAction::SliderBright);
-
-        swprintf_s(buf, L"%.2fx", cfg_.contrast);
-        drawSlider(tr(L"Контраст", L"Contrast"), buf, cfg_.contrast, 0.50f, 2.40f, HitAction::SliderContrast);
-
-        swprintf_s(buf, L"%.2f", cfg_.gamma);
-        drawSlider(tr(L"Гамма", L"Gamma"), buf, cfg_.gamma, 0.50f, 2.20f, HitAction::SliderGamma);
-
-        swprintf_s(buf, L"%d%%", static_cast<int>(std::round(cfg_.edgeBoost * 100.0f)));
-        drawSlider(tr(L"Резкость контуров (Edge)", L"Edge Boost"), buf, cfg_.edgeBoost, 0.0f, 1.0f, HitAction::SliderEdge);
-
-        ry += 4.0f * s;
-
-        // Section 4: Color Swatches & Mode
-        auto colorModeStr = [&]() -> std::wstring {
-            switch (cfg_.colorMode) {
-                case ColorMode::LumaShadedMono:  return tr(L"Моно", L"Mono");
-                case ColorMode::TrueColor:       return L"TrueColor";
-                case ColorMode::GradientDuotone: return tr(L"Дуотон", L"Duotone");
-            }
-            return L"Mono";
-        };
-        float swW = 72.0f * s;
-        float cmW = rw - swW * 2 - 12.0f * s;
-        drawCycleChip(Gdiplus::RectF(rx, ry, cmW, 28.0f * s), tr(L"Цвет", L"Color"), colorModeStr(), HitAction::ColorModeCycle);
-
-        auto drawSwatch = [&](float sx, const wchar_t* lbl, uint32_t rgbVal, HitAction act) {
-            Gdiplus::RectF r(sx, ry, swW, 28.0f * s);
-            int hi = addHit(r, act);
-            fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == hi ? argb(36, 255, 255, 255) : argb(18, 255, 255, 255)), r, 8.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), r, 8.0f * s);
-            Gdiplus::RectF crBox(sx + 6.0f * s, ry + 6.0f * s, 16.0f * s, 16.0f * s);
-            fillRoundRect(g, Gdiplus::SolidBrush(rgbColor(rgbVal)), crBox, 4.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(argb(90, 255, 255, 255), 1.0f), crBox, 4.0f * s);
-            g.DrawString(lbl, -1, &fSmall, Gdiplus::RectF(sx + 24.0f * s, ry, swW - 26.0f * s, 28.0f * s), &sfC, &brText);
-        };
-        drawSwatch(rx + cmW + 6.0f * s, L"BG", cfg_.bgRgb, HitAction::PickBgColor);
-        drawSwatch(rx + cmW + swW + 12.0f * s, L"FG", cfg_.fgRgb, HitAction::PickFgColor);
-        ry += 36.0f * s;
-
-        // Section 5: Effect Toggles (2 rows of compact chips)
-        struct TogItem { const wchar_t* ru; const wchar_t* en; bool on; HitAction act; };
-        TogItem togs[] = {
-            {L"Сканлайны", L"Scanlines", cfg_.scanlines, HitAction::ToggleScanlines},
-            {L"Свечение",  L"Bloom",     cfg_.bloom,     HitAction::ToggleBloom},
-            {L"Дизеринг",  L"Dither",    cfg_.orderedDither, HitAction::ToggleDither},
-            {L"Инверсия",  L"Invert",    cfg_.invert,    HitAction::ToggleInvert},
-            {L"Без полос", L"Fill 16:9", cfg_.fillFrame, HitAction::ToggleFill},
-            {L"Звук",      L"Audio",     cfg_.keepAudio, HitAction::ToggleAudio},
-        };
-        float tw = (rw - 12.0f * s) / 3.0f;
-        for (int i = 0; i < 6; ++i) {
-            int col = i % 3;
-            int row = i / 3;
-            Gdiplus::RectF trR(rx + col * (tw + 6.0f * s), ry + row * 30.0f * s, tw, 24.0f * s);
-            int hi = addHit(trR, togs[i].act);
-            bool on = togs[i].on;
-            fillRoundRect(g, Gdiplus::SolidBrush(on ? argb(42, 62, 232, 181) : (hoverIdx_ == hi ? argb(28, 255, 255, 255) : argb(14, 255, 255, 255))), trR, 7.0f * s);
-            drawRoundRect(g, Gdiplus::Pen(on ? cAccent : argb(26, 255, 255, 255), 1.0f), trR, 7.0f * s);
-            Gdiplus::SolidBrush tb(on ? cText : cMuted);
-            g.DrawString(tr(togs[i].ru, togs[i].en).c_str(), -1, &fSmall, trR, &sfC, &tb);
+        // Group 2: Typography & Grid Density (100px)
+        {
+            float iy = drawSubCard(100.0f * s, L"СИМВОЛЫ И СЕТКА", L"TYPOGRAPHY & GRID");
+            auto charsetLabel = [&]() -> std::wstring {
+                switch (cfg_.charset) {
+                    case CharsetPreset::ClassicDense: return L"Classic";
+                    case CharsetPreset::Bourke70:     return L"Bourke 70";
+                    case CharsetPreset::CleanShort:   return L"Minimal";
+                    case CharsetPreset::BlockShades:  return L"░▒▓█";
+                    case CharsetPreset::BinaryBits:   return L"01 Bits";
+                    case CharsetPreset::Custom:       return L"Custom";
+                }
+                return L"Classic";
+            };
+            drawCycleChip(Gdiplus::RectF(irx, iy, pBtnW, 26.0f * s), tr(L"Набор", L"Chars"), charsetLabel(), HitAction::CharsetCycle);
+            drawCycleChip(Gdiplus::RectF(irx + pBtnW + 8.0f * s, iy, pBtnW, 26.0f * s), tr(L"Шрифт", L"Font"), cfg_.fontName, HitAction::FontCycle);
+            iy += 33.0f * s;
+            wchar_t buf[64];
+            swprintf_s(buf, L"%d px (%dx%d)", cfg_.cellHeight, gCols, gRows);
+            drawSliderRow(iy, tr(L"Размер ячейки", L"Cell Size"), buf, static_cast<float>(cfg_.cellHeight), 8.0f, 28.0f, HitAction::SliderCellH);
         }
-        ry += 66.0f * s;
 
-        // Section 6: Resolution & FPS
-        auto resStr = [&]() -> std::wstring {
-            switch (cfg_.resolution) {
-                case OutputResolution::FHD1080: return L"1920x1080";
-                case OutputResolution::QHD1440: return L"2560x1440";
-                case OutputResolution::UHD4K:   return L"3840x2160";
-                case OutputResolution::MatchSource: return tr(L"Исходное", L"Source");
+        // Group 3: Image & Edge Tuning (172px)
+        {
+            float iy = drawSubCard(172.0f * s, L"ТОН И КОНТУРЫ", L"IMAGE & EDGES");
+            wchar_t buf[64];
+            swprintf_s(buf, L"%+d%%", static_cast<int>(std::round(cfg_.brightness * 100.0f)));
+            drawSliderRow(iy, tr(L"Яркость", L"Brightness"), buf, cfg_.brightness, -0.40f, 0.40f, HitAction::SliderBright);
+
+            swprintf_s(buf, L"%.2fx", cfg_.contrast);
+            drawSliderRow(iy, tr(L"Контраст", L"Contrast"), buf, cfg_.contrast, 0.50f, 2.40f, HitAction::SliderContrast);
+
+            swprintf_s(buf, L"%.2f", cfg_.gamma);
+            drawSliderRow(iy, tr(L"Гамма", L"Gamma"), buf, cfg_.gamma, 0.50f, 2.20f, HitAction::SliderGamma);
+
+            swprintf_s(buf, L"%d%%", static_cast<int>(std::round(cfg_.edgeBoost * 100.0f)));
+            drawSliderRow(iy, tr(L"Контуры (Edge)", L"Edge Boost"), buf, cfg_.edgeBoost, 0.0f, 1.0f, HitAction::SliderEdge);
+        }
+
+        // Group 4: Colors & Visual FX (124px)
+        {
+            float iy = drawSubCard(124.0f * s, L"ЦВЕТА И ЭФФЕКТЫ", L"COLORS & FX");
+            auto colorModeStr = [&]() -> std::wstring {
+                switch (cfg_.colorMode) {
+                    case ColorMode::LumaShadedMono:  return tr(L"Моно", L"Mono");
+                    case ColorMode::TrueColor:       return L"TrueColor";
+                    case ColorMode::GradientDuotone: return tr(L"Дуотон", L"Duotone");
+                }
+                return L"Mono";
+            };
+            float swW = 68.0f * s;
+            float cmW = irw - swW * 2 - 12.0f * s;
+            drawCycleChip(Gdiplus::RectF(irx, iy, cmW, 26.0f * s), tr(L"Режим", L"Mode"), colorModeStr(), HitAction::ColorModeCycle);
+
+            auto drawSwatch = [&](float sx, const wchar_t* lbl, uint32_t rgbVal, HitAction act) {
+                Gdiplus::RectF r(sx, iy, swW, 26.0f * s);
+                int hi = addHit(r, act);
+                fillRoundRect(g, Gdiplus::SolidBrush(hoverIdx_ == hi ? argb(36, 255, 255, 255) : argb(18, 255, 255, 255)), r, 8.0f * s);
+                drawRoundRect(g, Gdiplus::Pen(cBorder, 1.0f), r, 8.0f * s);
+                Gdiplus::RectF crBox(sx + 6.0f * s, iy + 5.0f * s, 16.0f * s, 16.0f * s);
+                fillRoundRect(g, Gdiplus::SolidBrush(rgbColor(rgbVal)), crBox, 4.0f * s);
+                drawRoundRect(g, Gdiplus::Pen(argb(90, 255, 255, 255), 1.0f), crBox, 4.0f * s);
+                g.DrawString(lbl, -1, &fSmall, Gdiplus::RectF(sx + 24.0f * s, iy, swW - 26.0f * s, 26.0f * s), &sfC, &brText);
+            };
+            drawSwatch(irx + cmW + 6.0f * s, L"BG", cfg_.bgRgb, HitAction::PickBgColor);
+            drawSwatch(irx + cmW + swW + 12.0f * s, L"FG", cfg_.fgRgb, HitAction::PickFgColor);
+            iy += 33.0f * s;
+
+            struct TogItem { const wchar_t* ru; const wchar_t* en; bool on; HitAction act; };
+            TogItem togs[] = {
+                {L"Сканлайны", L"Scanlines", cfg_.scanlines, HitAction::ToggleScanlines},
+                {L"Свечение",  L"Bloom",     cfg_.bloom,     HitAction::ToggleBloom},
+                {L"Дизеринг",  L"Dither",    cfg_.orderedDither, HitAction::ToggleDither},
+                {L"Инверсия",  L"Invert",    cfg_.invert,    HitAction::ToggleInvert},
+                {L"Без полос", L"Fill 16:9", cfg_.fillFrame, HitAction::ToggleFill},
+                {L"Звук",      L"Audio",     cfg_.keepAudio, HitAction::ToggleAudio},
+            };
+            float tw = (irw - 12.0f * s) / 3.0f;
+            for (int i = 0; i < 6; ++i) {
+                int col = i % 3;
+                int row = i / 3;
+                Gdiplus::RectF trR(irx + col * (tw + 6.0f * s), iy + row * 29.0f * s, tw, 24.0f * s);
+                int hi = addHit(trR, togs[i].act);
+                bool on = togs[i].on;
+                fillRoundRect(g, Gdiplus::SolidBrush(on ? argb(44, 62, 232, 181) : (hoverIdx_ == hi ? argb(28, 255, 255, 255) : argb(14, 255, 255, 255))), trR, 7.0f * s);
+                drawRoundRect(g, Gdiplus::Pen(on ? cAccent : argb(26, 255, 255, 255), 1.0f), trR, 7.0f * s);
+                Gdiplus::SolidBrush tb(on ? cText : cMuted);
+                g.DrawString(tr(togs[i].ru, togs[i].en).c_str(), -1, &fSmall, trR, &sfC, &tb);
             }
-            return L"1080p";
-        };
-        std::wstring fpsStr = (cfg_.targetFps > 0) ? (std::to_wstring(cfg_.targetFps) + L" FPS") : tr(L"Исходн.", L"Source");
-        drawCycleChip(Gdiplus::RectF(rx, ry, pBtnW, 28.0f * s), tr(L"Формат", L"Res"), resStr(), HitAction::CycleResolution);
-        drawCycleChip(Gdiplus::RectF(rx + pBtnW + 8.0f * s, ry, pBtnW, 28.0f * s), L"FPS", fpsStr, HitAction::CycleFps);
+        }
+
+        // Group 5: Output & Wallpaper Engine (2 rows -> 94px cleanly fitting at all heights!)
+        {
+            float remH = std::max(88.0f * s, (m.bodyTop + m.bodyH - 12.0f * s) - ry);
+            float iy = drawSubCard(remH, L"ЭКСПОРТ И WALLPAPER ENGINE", L"EXPORT & WALLPAPER ENGINE");
+            auto resStr = [&]() -> std::wstring {
+                switch (cfg_.resolution) {
+                    case OutputResolution::FHD1080: return L"1920x1080";
+                    case OutputResolution::QHD1440: return L"2560x1440";
+                    case OutputResolution::UHD4K:   return L"3840x2160";
+                    case OutputResolution::MatchSource: return tr(L"Исходн.", L"Source");
+                }
+                return L"1080p";
+            };
+            std::wstring fpsStr = (cfg_.targetFps > 0) ? (std::to_wstring(cfg_.targetFps) + L" FPS") : tr(L"Исходн.", L"Source");
+            std::wstring crfStr = (cfg_.crf <= 14) ? tr(L"Ультра (14)", L"Ultra (14)")
+                                : (cfg_.crf <= 16 ? tr(L"Высокое (16)", L"High (16)") : tr(L"Среднее (20)", L"Bal (20)"));
+            drawCycleChip(Gdiplus::RectF(irx, iy, pBtnW, 26.0f * s), tr(L"Формат", L"Res"), resStr(), HitAction::CycleResolution);
+            drawCycleChip(Gdiplus::RectF(irx + pBtnW + 8.0f * s, iy, pBtnW, 26.0f * s), L"FPS", fpsStr, HitAction::CycleFps);
+            iy += 32.0f * s;
+            drawCycleChip(Gdiplus::RectF(irx, iy, pBtnW, 26.0f * s), tr(L"Качество", L"Qual"), crfStr, HitAction::CycleCrf);
+
+            Gdiplus::RectF monBtn(irx + pBtnW + 8.0f * s, iy, pBtnW, 26.0f * s);
+            int monHi = addHit(monBtn, HitAction::ToggleAllMonitors);
+            fillRoundRect(g, Gdiplus::SolidBrush(allMonitors_ ? argb(42, 56, 189, 248) : (hoverIdx_ == monHi ? argb(28, 255, 255, 255) : argb(14, 255, 255, 255))), monBtn, 8.0f * s);
+            drawRoundRect(g, Gdiplus::Pen(allMonitors_ ? cCyan : argb(26, 255, 255, 255), 1.0f), monBtn, 8.0f * s);
+            Gdiplus::SolidBrush mb(allMonitors_ ? cText : cMuted);
+            g.DrawString(allMonitors_ ? tr(L"Мониторы: Все", L"Monitors: All").c_str() : tr(L"Мониторы: 1-й", L"Monitor: Main").c_str(),
+                         -1, &fSmall, monBtn, &sfC, &mb);
+        }
     }
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
+    BitBlt(hdc, 0, 0, w, h, backDc_, 0, 0, SRCCOPY);
+    if (!dumpUiPath_.empty() && ++dumpTick_ == 2) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 24;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        int stride = ((w * 3 + 3) & ~3);
+        std::vector<uint8_t> bits(static_cast<size_t>(stride) * h);
+        if (GetDIBits(backDc_, backBmp_, 0, h, bits.data(), &bmi, DIB_RGB_COLORS)) {
+            BITMAPFILEHEADER bfh{};
+            bfh.bfType = 0x4D42;
+            bfh.bfOffBits = sizeof(bfh) + sizeof(BITMAPINFOHEADER);
+            bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(bits.size());
+            HANDLE hf = CreateFileW(dumpUiPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, &bfh, sizeof(bfh), &wr, nullptr);
+                WriteFile(hf, &bmi.bmiHeader, sizeof(BITMAPINFOHEADER), &wr, nullptr);
+                WriteFile(hf, bits.data(), static_cast<DWORD>(bits.size()), &wr, nullptr);
+                CloseHandle(hf);
+            }
+        }
+        dumpUiPath_.clear();
+    }
 }
 
 void StudioWindow::applySliderFromX(const HitZone& hz, int clientX) {
@@ -959,14 +1057,7 @@ void StudioWindow::loadVideoFile(const std::wstring& path) {
         std::vector<std::vector<uint8_t>> frames;
         if (mi.valid) {
             int count = mi.durationSec > 1.2 ? 16 : 6;
-            double dur = std::max(0.2, mi.durationSec);
-            for (int i = 0; i < count && !shuttingDown_.load(); ++i) {
-                double ts = (count > 1) ? (dur * 0.04 + (dur * 0.90) * (static_cast<double>(i) / (count - 1))) : 0.0;
-                std::vector<uint8_t> fr;
-                if (af::media::extractRgbFrame(ff_, path, ts, kPrevW, kPrevH, fillNow, fr)) {
-                    frames.push_back(std::move(fr));
-                }
-            }
+            af::media::extractPreviewStrip(ff_, path, mi.durationSec, kPrevW, kPrevH, fillNow, count, frames, &shuttingDown_);
         }
         if (shuttingDown_.load()) return;
         {
@@ -975,6 +1066,7 @@ void StudioWindow::loadVideoFile(const std::wstring& path) {
             if (!frames.empty()) {
                 isProceduralDemo_ = false;
                 previewFrames_ = std::move(frames);
+                previewDownsampledDirty_ = true;
                 previewIdx_ = 0;
                 playingPreview_ = previewFrames_.size() > 1;
                 statusBanner_ = tr(L"Видео готово к генерации! Настройте стиль и нажмите кнопку ниже.",
@@ -1007,14 +1099,10 @@ void StudioWindow::startRender(bool installToWe) {
     }
 
     wallpaperTitle_ = sanitizeAndPickTitle(titleEdit_);
-    std::wstring outDir;
-    std::wstring mp4Path;
-
+    std::wstring targetParent;
     if (installToWe && we_.found) {
-        outDir = af::we::ensureUniqueProjectDir(we_.projectsDir, wallpaperTitle_, true);
-        mp4Path = (fs::path(outDir) / L"wallpaper.mp4").wstring();
+        targetParent = we_.projectsDir;
     } else {
-        // Browse output folder for standalone WE folder or MP4
         BROWSEINFOW bi{};
         bi.hwndOwner = hwnd_;
         std::wstring prompt = tr(L"Выберите папку для сохранения ASCII обоев", L"Select folder to save ASCII Wallpaper");
@@ -1026,13 +1114,14 @@ void StudioWindow::startRender(bool installToWe) {
         bool gotPath = SHGetPathFromIDListW(pidl, dirBuf) != FALSE;
         CoTaskMemFree(pidl);
         if (!gotPath) return;
-        outDir = af::we::ensureUniqueProjectDir(dirBuf, wallpaperTitle_, true);
-        mp4Path = (fs::path(outDir) / L"wallpaper.mp4").wstring();
+        targetParent = dirBuf;
     }
 
-    std::wstring jpgPath = (fs::path(outDir) / L"preview.jpg").wstring();
+    // Stage ALL rendering OUTSIDE Wallpaper Engine's watched directory until 100% finished & valid!
+    std::wstring stageDir = af::we::createTempStageDir();
+    std::wstring stageMp4 = (fs::path(stageDir) / L"wallpaper.mp4").wstring();
+    std::wstring stageJpg = (fs::path(stageDir) / L"preview.jpg").wstring();
     std::wstring srcName = fs::path(videoPath_).filename().wstring();
-    af::we::writeVideoProjectJson(outDir, wallpaperTitle_, srcName);
 
     if (renderThread_.joinable()) renderThread_.join();
     cancelRender_.store(false);
@@ -1041,7 +1130,7 @@ void StudioWindow::startRender(bool installToWe) {
         std::lock_guard<std::mutex> lk(mu_);
         renderOk_ = false;
         renderProg_ = RenderProgress{};
-        statusBanner_ = tr(L"Запуск рендера...", L"Starting render...");
+        statusBanner_ = tr(L"Подготовка рендера...", L"Preparing render...");
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -1050,25 +1139,44 @@ void StudioWindow::startRender(bool installToWe) {
     std::wstring inPath = videoPath_;
     std::wstring titleSnap = wallpaperTitle_;
     WeInfo weSnap = we_;
+    bool allMon = allMonitors_;
 
-    renderThread_ = std::thread([this, cfgSnap, miSnap, inPath, outDir, mp4Path, jpgPath, srcName, titleSnap, weSnap, installToWe]() {
+    renderThread_ = std::thread([this, cfgSnap, miSnap, inPath, stageDir, stageMp4, stageJpg,
+                                 targetParent, srcName, titleSnap, weSnap, installToWe, allMon]() {
         std::string err;
+        auto lastPost = std::chrono::steady_clock::now();
         bool ok = af::render::renderVideoToMp4(
-            ff_, inPath, miSnap, cfgSnap, mp4Path, jpgPath, cancelRender_,
-            [this](const RenderProgress& rp) {
+            ff_, inPath, miSnap, cfgSnap, stageMp4, stageJpg, cancelRender_,
+            [this, &lastPost](const RenderProgress& rp) {
+                auto now = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     renderProg_ = rp;
                 }
-                if (hwnd_) PostMessageW(hwnd_, WM_APP_RENDER_PROGRESS, 0, 0);
+                if (now - lastPost >= std::chrono::milliseconds(90)) {
+                    lastPost = now;
+                    if (hwnd_) PostMessageW(hwnd_, WM_APP_RENDER_PROGRESS, 0, 0);
+                }
             },
             &err);
 
+        std::wstring finalProjDir;
+        std::wstring finalMp4;
         if (ok) {
-            af::we::writeVideoProjectJson(outDir, titleSnap, srcName);
-            if (installToWe && weSnap.found) {
-                af::we::applyWallpaper(weSnap, mp4Path, true);
+            MediaInfo checkOut = af::media::probeMedia(ff_, stageMp4);
+            if (!checkOut.valid) {
+                ok = false;
+                err = "Rendered MP4 failed integrity validation";
+            } else if (!af::we::commitProjectAtomically(stageDir, targetParent, titleSnap, srcName, finalProjDir, finalMp4)) {
+                ok = false;
+                err = "Failed to copy finished project into target folder";
+            } else if (installToWe && weSnap.found) {
+                af::we::applyWallpaper(weSnap, finalMp4, allMon);
             }
+        }
+
+        if (!ok) {
+            af::we::removeDirQuietly(stageDir);
         }
 
         if (shuttingDown_.load()) return;
@@ -1076,11 +1184,11 @@ void StudioWindow::startRender(bool installToWe) {
             std::lock_guard<std::mutex> lk(mu_);
             renderOk_ = ok;
             if (ok) {
-                lastOutputMp4_ = mp4Path;
-                lastProjectDir_ = outDir;
+                lastOutputMp4_ = finalMp4;
+                lastProjectDir_ = finalProjDir;
                 statusBanner_ = (installToWe && weSnap.found)
-                    ? tr(L"✓ Готово! ASCII-обои сгенерированы и применены в Wallpaper Engine!",
-                         L"✓ Done! ASCII wallpaper generated & applied in Wallpaper Engine!")
+                    ? tr(L"✓ Готово! Обои сохранены и применены в Wallpaper Engine!",
+                         L"✓ Done! Wallpaper saved & applied in Wallpaper Engine!")
                     : tr(L"✓ Готово! Обои и проект сохранены в выбранную папку.",
                          L"✓ Done! Wallpaper & WE project saved to folder.");
             } else if (cancelRender_.load()) {
@@ -1166,7 +1274,7 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wp);
             SetTextColor(hdc, RGB(240, 245, 250));
-            SetBkColor(hdc, RGB(18, 24, 34));
+            SetBkColor(hdc, RGB(16, 23, 34));
             return reinterpret_cast<LRESULT>(titleBgBrush_);
         }
 
@@ -1177,24 +1285,26 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = static_cast<LONG>(1040 * dpiScale_);
-            mmi->ptMinTrackSize.y = static_cast<LONG>(680 * dpiScale_);
+            mmi->ptMinTrackSize.x = static_cast<LONG>(1060 * dpiScale_);
+            mmi->ptMinTrackSize.y = static_cast<LONG>(700 * dpiScale_);
             return 0;
         }
 
         case WM_TIMER:
             if (wp == TIMER_ANIM) {
-                bgPhase_ += 0.03f;
-                if (playingPreview_ && previewFrames_.size() > 1) {
-                    static int tick = 0;
-                    if (++tick >= 4) { // ~7.5 preview FPS smoothly scrubbing through cached keyframes
-                        tick = 0;
+                // Pause preview playback while rendering or actively dragging sliders so zero lag!
+                if (playingPreview_ && !rendering_.load() && activeDrag_ == HitAction::None) {
+                    size_t n = 0;
+                    {
                         std::lock_guard<std::mutex> lk(mu_);
-                        previewIdx_ = (previewIdx_ + 1) % previewFrames_.size();
-                        invalidatePreview();
+                        n = previewFrames_.size();
+                        if (n > 1) {
+                            previewIdx_ = (previewIdx_ + 1) % n;
+                            invalidatePreview();
+                        }
                     }
+                    if (n > 1) InvalidateRect(hwnd_, nullptr, FALSE);
                 }
-                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
@@ -1281,7 +1391,7 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
             if (viewportRect_.Contains(static_cast<float>(x), static_cast<float>(y))) {
-                splitRatio_ = (splitRatio_ > 0.1f && splitRatio_ < 0.9f) ? 0.0f : (splitRatio_ <= 0.1f ? 0.5f : 0.30f);
+                splitRatio_ = (splitRatio_ > 0.1f && splitRatio_ < 0.9f) ? 0.0f : (splitRatio_ <= 0.1f ? 0.5f : 0.32f);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -1318,7 +1428,11 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     case HitAction::TitleMinimize: ShowWindow(hwnd_, SW_MINIMIZE); return 0;
                     case HitAction::TitleMaximize: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return 0;
                     case HitAction::TitleClose:    PostMessageW(hwnd_, WM_CLOSE, 0, 0); return 0;
-                    case HitAction::ToggleLang:    langRu_ = !langRu_; InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+                    case HitAction::ToggleLang:
+                        langRu_ = !langRu_;
+                        updateTitleEditRect();
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        return 0;
                     case HitAction::InstallFfmpeg: installFfmpegWinget(); return 0;
                     case HitAction::BrowseWeDir:   browseWeFolder(); return 0;
                     case HitAction::OpenVideo:     openVideoDialog(); return 0;
@@ -1366,7 +1480,8 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                         if (!videoPath_.empty()) loadVideoFile(videoPath_);
                         else InvalidateRect(hwnd_, nullptr, FALSE);
                         return 0;
-                    case HitAction::ToggleAudio:     cfg_.keepAudio = !cfg_.keepAudio; InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+                    case HitAction::ToggleAudio:       cfg_.keepAudio = !cfg_.keepAudio; InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+                    case HitAction::ToggleAllMonitors: allMonitors_ = !allMonitors_; InvalidateRect(hwnd_, nullptr, FALSE); return 0;
 
                     case HitAction::CycleResolution: {
                         int nxt = (static_cast<int>(cfg_.resolution) + 1) % 4;
@@ -1382,15 +1497,22 @@ LRESULT StudioWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                         InvalidateRect(hwnd_, nullptr, FALSE);
                         return 0;
                     }
+                    case HitAction::CycleCrf: {
+                        static constexpr int kCrfs[] = {16, 14, 20};
+                        int cur = 0;
+                        for (int c = 0; c < 3; ++c) if (cfg_.crf == kCrfs[c]) cur = c;
+                        cfg_.crf = kCrfs[(cur + 1) % 3];
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        return 0;
+                    }
 
-                    case HitAction::ApplyToWe:       startRender(true); return 0;
-                    case HitAction::ExportMp4:       startRender(false); return 0;
+                    case HitAction::ApplyToWe:        startRender(true); return 0;
+                    case HitAction::ExportMp4:        startRender(false); return 0;
                     case HitAction::OpenOutputFolder: openOutputFolder(); return 0;
                     default: break;
                 }
             }
 
-            // Drag window by top bar
             if (y < static_cast<int>(54 * dpiScale_)) {
                 ReleaseCapture();
                 SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);

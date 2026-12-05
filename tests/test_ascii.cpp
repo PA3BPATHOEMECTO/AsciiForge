@@ -102,11 +102,15 @@ int main() {
     }
     CHECK(peakR > peakG + 60);
 
-    // 5. Wallpaper Engine path sanitization & project.json schema
+    // 5. Wallpaper Engine path sanitization, temp staging, & atomic commit
     CHECK(af::we::sanitizeFolderName(L"  My:Cool/Ascii*Test?  ") == L"My_Cool_Ascii_Test_");
     fs::path tmpDir = fs::temp_directory_path() / L"AsciiForgeTestProj";
     fs::remove_all(tmpDir);
-    std::wstring pdir = af::we::ensureUniqueProjectDir(tmpDir.wstring(), L"Cathedral Silver", true);
+    std::wstring stageDir = af::we::createTempStageDir();
+    CHECK(fs::exists(stageDir));
+    fs::create_directories(tmpDir);
+    std::wstring pdir = (tmpDir / L"Cathedral Silver").wstring();
+    fs::create_directories(pdir);
     CHECK(af::we::writeVideoProjectJson(pdir, L"Cathedral Silver", L"test.mp4"));
     {
         std::ifstream jf(fs::path(pdir) / L"project.json");
@@ -116,13 +120,13 @@ int main() {
         CHECK(jtxt.find("\"preview\" : \"preview.jpg\"") != std::string::npos);
     }
 
-    // 6. FFmpeg discovery & synthetic video end-to-end MP4 + preview.jpg render
+    // 6. FFmpeg discovery, preview strip extraction, & atomic MP4 render
     auto ff = af::media::findFfmpeg();
     printf("FFmpeg detected: %s\n", ff.valid ? af::toUtf8(ff.ffmpegExe).c_str() : "NO");
     if (ff.valid) {
         fs::path synMp4 = tmpDir / L"synth_in.mp4";
-        fs::path outMp4 = fs::path(pdir) / L"wallpaper.mp4";
-        fs::path outJpg = fs::path(pdir) / L"preview.jpg";
+        fs::path stgMp4 = fs::path(stageDir) / L"wallpaper.mp4";
+        fs::path stgJpg = fs::path(stageDir) / L"preview.jpg";
 
         std::wstring genCmd = L"\"" + ff.ffmpegExe + L"\" -y -v error -f lavfi -i testsrc2=size=640x360:rate=30:duration=1.0 -c:v libx264 -pix_fmt yuv420p \"" + synMp4.wstring() + L"\"";
         STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
@@ -137,19 +141,28 @@ int main() {
         af::MediaInfo mi = af::media::probeMedia(ff, synMp4.wstring());
         CHECK(mi.valid && mi.width == 640 && mi.height == 360);
 
+        std::vector<std::vector<uint8_t>> strip;
+        CHECK(af::media::extractPreviewStrip(ff, synMp4.wstring(), mi.durationSec, 640, 360, true, 6, strip));
+        CHECK(!strip.empty());
+
         std::atomic<bool> cancel{false};
         std::string err;
         int progCalls = 0;
-        bool ok = af::render::renderVideoToMp4(ff, synMp4.wstring(), mi, cfg, outMp4.wstring(), outJpg.wstring(), cancel,
+        bool ok = af::render::renderVideoToMp4(ff, synMp4.wstring(), mi, cfg, stgMp4.wstring(), stgJpg.wstring(), cancel,
             [&](const af::RenderProgress&) { ++progCalls; }, &err);
         CHECK(ok);
         CHECK(progCalls > 0);
-        CHECK(fs::exists(outMp4) && fs::file_size(outMp4) > 5000);
-        CHECK(fs::exists(outJpg) && fs::file_size(outJpg) > 1000);
 
-        af::MediaInfo outMi = af::media::probeMedia(ff, outMp4.wstring());
+        std::wstring outProjDir, outMp4Str;
+        CHECK(af::we::commitProjectAtomically(stageDir, tmpDir.wstring(), L"Cathedral Silver", L"synth_in.mp4", outProjDir, outMp4Str));
+        CHECK(fs::exists(outMp4Str) && fs::file_size(outMp4Str) > 5000);
+        CHECK(fs::exists(fs::path(outProjDir) / L"preview.jpg"));
+        CHECK(fs::exists(fs::path(outProjDir) / L"project.json"));
+
+        af::MediaInfo outMi = af::media::probeMedia(ff, outMp4Str);
         CHECK(outMi.valid && outMi.width == 1920 && outMi.height == 1080);
     }
+    af::we::removeDirQuietly(stageDir);
 
     fs::remove_all(tmpDir);
     auto we = af::we::detectWallpaperEngine();

@@ -103,7 +103,7 @@ static BOOL CALLBACK countMonitorCb(HMONITOR, HDC, LPRECT, LPARAM data) {
     return TRUE;
 }
 
-static bool launchControl(const std::wstring& exePath, const std::wstring& args) {
+static bool launchAndWaitControl(const std::wstring& exePath, const std::wstring& args, bool waitForExit) {
     std::wstring cmd = L"\"" + exePath + L"\" " + args;
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(L'\0');
@@ -112,9 +112,22 @@ static bool launchControl(const std::wstring& exePath, const std::wstring& args)
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi);
     if (!ok) return false;
+    if (waitForExit) {
+        WaitForSingleObject(pi.hProcess, 4500);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+static bool moveOrCopyReplace(const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    if (!fs::exists(src, ec)) return false;
+    if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        return true;
+    }
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    return !ec;
 }
 
 } // namespace
@@ -139,10 +152,8 @@ WeInfo detectWallpaperEngine(const std::wstring& customInstallDir) {
     };
 
     if (!customInstallDir.empty()) {
-        std::wstring customExe = checkWeDir(customInstallDir);
-        if (acceptExe(customExe)) return info;
+        if (acceptExe(checkWeDir(customInstallDir))) return info;
     }
-
     if (acceptExe(runningExe)) return info;
 
     for (const wchar_t* valName : {L"installDirectory", L"installPath", L"InstallDir"}) {
@@ -154,7 +165,6 @@ WeInfo detectWallpaperEngine(const std::wstring& customInstallDir) {
     if (steamDir.empty()) steamDir = readRegString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
     if (!steamDir.empty()) {
         if (acceptExe(checkWeDir((fs::path(steamDir) / L"steamapps" / L"common" / L"wallpaper_engine").wstring()))) return info;
-        // Parse libraryfolders.vdf for alternate Steam libraries
         fs::path vdf = fs::path(steamDir) / L"steamapps" / L"libraryfolders.vdf";
         std::ifstream vf(vdf);
         if (vf) {
@@ -217,22 +227,56 @@ std::wstring sanitizeFolderName(const std::wstring& title) {
     return out;
 }
 
-std::wstring ensureUniqueProjectDir(const std::wstring& baseProjectsDir, const std::wstring& title, bool allowOverwrite) {
-    std::wstring clean = sanitizeFolderName(title);
+std::wstring createTempStageDir() {
     std::error_code ec;
-    fs::create_directories(fs::path(baseProjectsDir), ec);
-    fs::path cand = fs::path(baseProjectsDir) / clean;
-    if (!allowOverwrite && fs::exists(cand, ec)) {
-        for (int i = 2; i < 1000; ++i) {
-            fs::path numbered = fs::path(baseProjectsDir) / (clean + L" (" + std::to_wstring(i) + L")");
-            if (!fs::exists(numbered, ec)) {
-                cand = numbered;
-                break;
+    fs::path tmp = fs::temp_directory_path(ec);
+    if (ec) tmp = fs::current_path(ec);
+    std::wstring uniq = L"AsciiForge_Stage_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    fs::path dir = tmp / uniq;
+    fs::create_directories(dir, ec);
+    return dir.wstring();
+}
+
+void removeDirQuietly(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::error_code ec;
+    fs::remove_all(fs::path(dir), ec);
+}
+
+bool commitProjectAtomically(const std::wstring& stageDir,
+                             const std::wstring& targetParentDir,
+                             const std::wstring& title,
+                             const std::wstring& sourceFileName,
+                             std::wstring& outProjectDir,
+                             std::wstring& outMp4Path) {
+    std::error_code ec;
+    fs::path sDir(stageDir);
+    fs::path srcMp4 = sDir / L"wallpaper.mp4";
+    fs::path srcJpg = sDir / L"preview.jpg";
+    if (!fs::exists(srcMp4, ec)) return false;
+
+    fs::create_directories(fs::path(targetParentDir), ec);
+    std::wstring baseName = sanitizeFolderName(title);
+
+    // Pick clean folder; if Wallpaper Engine currently locks an active wallpaper of same name, use numbered suffix
+    fs::path dstDir = fs::path(targetParentDir) / baseName;
+    for (int attempt = 1; attempt <= 20; ++attempt) {
+        fs::path candDir = (attempt == 1) ? dstDir : (fs::path(targetParentDir) / (baseName + L" (" + std::to_wstring(attempt) + L")"));
+        fs::create_directories(candDir, ec);
+        if (ec) continue;
+        fs::path candMp4 = candDir / L"wallpaper.mp4";
+        if (moveOrCopyReplace(srcMp4, candMp4)) {
+            if (fs::exists(srcJpg, ec)) {
+                moveOrCopyReplace(srcJpg, candDir / L"preview.jpg");
             }
+            writeVideoProjectJson(candDir.wstring(), title, sourceFileName);
+            outProjectDir = candDir.wstring();
+            outMp4Path = candMp4.wstring();
+            removeDirQuietly(stageDir);
+            return true;
         }
     }
-    fs::create_directories(cand, ec);
-    return cand.wstring();
+    return false;
 }
 
 bool writeVideoProjectJson(const std::wstring& projectDir, const std::wstring& title, const std::wstring& sourceFileName) {
@@ -270,16 +314,19 @@ bool applyWallpaper(const WeInfo& we, const std::wstring& mp4OrProjectPath, bool
     bool runningNow = false;
     findRunningWeExe(runningNow);
     if (!runningNow) {
-        launchControl(we.exePath, L"");
-        Sleep(1800);
+        launchAndWaitControl(we.exePath, L"", false);
+        Sleep(2200);
     }
+
+    // Give WE directory watcher a moment to index newly committed project.json before control IPC
+    Sleep(550);
 
     int nMon = allMonitors ? monitorCount() : 1;
     bool ok = true;
     for (int m = 0; m < nMon; ++m) {
         std::wstring args = L"-control openWallpaper -file \"" + mp4OrProjectPath + L"\" -monitor " + std::to_wstring(m);
-        if (!launchControl(we.exePath, args)) ok = false;
-        if (m + 1 < nMon) Sleep(180);
+        if (!launchAndWaitControl(we.exePath, args, true)) ok = false;
+        if (m + 1 < nMon) Sleep(450);
     }
     return ok;
 }

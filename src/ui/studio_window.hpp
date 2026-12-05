@@ -24,12 +24,11 @@ constexpr UINT WM_APP_ENV_REFRESH = WM_APP + 104;
 
 class StudioWindow {
 public:
-    bool create(HINSTANCE hInst, bool smokeTest = false);
+    bool create(HINSTANCE hInst, bool smokeTest = false, const std::wstring& dumpUiPath = {});
     void show();
     void shutdown();
     HWND hwnd() const { return hwnd_; }
 
-    // Generates a built-in high-contrast procedural demo frame so preview is alive immediately
     void loadProceduralDemo();
     void loadVideoFile(const std::wstring& path);
 
@@ -65,6 +64,7 @@ private:
         ToggleAllMonitors,
         CycleResolution,
         CycleFps,
+        CycleCrf,
         SliderCellH,
         SliderBright,
         SliderContrast,
@@ -72,8 +72,7 @@ private:
         SliderEdge,
         ApplyToWe,
         ExportMp4,
-        OpenOutputFolder,
-        ReapplyWe
+        OpenOutputFolder
     };
 
     struct HitZone {
@@ -84,12 +83,28 @@ private:
         float valMax = 1.0f;
     };
 
+    struct LayoutMetrics {
+        int w = 1280, h = 800;
+        float leftX = 18.0f, leftW = 800.0f;
+        float rightX = 834.0f, rightW = 404.0f;
+        float bodyTop = 64.0f, bodyH = 720.0f;
+        float labelX = 32.0f, labelW = 74.0f;
+        float titleBoxX = 114.0f, titleBoxW = 300.0f;
+        float titleBarTop = 64.0f, titleBarH = 46.0f;
+        float demoBtnX = 0.0f, demoBtnW = 84.0f;
+        float openBtnX = 0.0f, openBtnW = 142.0f;
+        float prevCardY = 120.0f, prevCardH = 450.0f;
+        float actY = 580.0f, actH = 108.0f;
+    };
+
+    LayoutMetrics computeLayout(int w, int h) const;
     void updateTitleEditRect();
+    void ensureBackbuffers(HDC refDc, int w, int h);
+    void freeGdiResources();
+    void rebuildStaticBgCache(HDC refDc, int w, int h);
     void paint(HDC hdc);
-    void paintBackground(Gdiplus::Graphics& g, int w, int h);
-    void rebuildAmbientCache(int w, int h);
     void ensurePreviewRendered();
-    void invalidateAtlas() { atlasDirty_ = true; previewDirty_ = true; }
+    void invalidateAtlas() { atlasDirty_ = true; previewDownsampledDirty_ = true; previewDirty_ = true; }
     void invalidatePreview() { previewDirty_ = true; }
 
     void openVideoDialog();
@@ -109,10 +124,21 @@ private:
     HFONT titleFont_ = nullptr;
     HBRUSH titleBgBrush_ = nullptr;
 
+    // Persistent double-buffering & cached static shader background
+    HDC backDc_ = nullptr;
+    HBITMAP backBmp_ = nullptr;
+    int backW_ = 0, backH_ = 0;
+
+    HDC bgCacheDc_ = nullptr;
+    HBITMAP bgCacheBmp_ = nullptr;
+    int bgCacheW_ = 0, bgCacheH_ = 0;
+
     float dpiScale_ = 1.0f;
     bool langRu_ = true;
     bool smokeTest_ = false;
-    float bgPhase_ = 0.0f;
+    std::wstring dumpUiPath_;
+    int dumpTick_ = 0;
+    bool allMonitors_ = true;
 
     af::media::FfmpegPaths ff_;
     af::WeInfo we_;
@@ -124,31 +150,25 @@ private:
     std::wstring lastOutputMp4_;
     std::wstring lastProjectDir_;
 
-    // Preview frames (854x480 RGB24 keyframes)
-    static constexpr int kPrevW = 854;
-    static constexpr int kPrevH = 480;
+    // Fast 16:9 interactive preview (640x360 = crisp, sub-ms CPU raster)
+    static constexpr int kPrevW = 640;
+    static constexpr int kPrevH = 360;
     std::vector<std::vector<uint8_t>> previewFrames_;
+    std::vector<std::vector<uint8_t>> previewSmallCache_;
     size_t previewIdx_ = 0;
     bool playingPreview_ = true;
     bool isProceduralDemo_ = false;
-    float splitRatio_ = 0.30f; // Left original / Right ASCII
+    float splitRatio_ = 0.32f;
 
     bool atlasDirty_ = true;
+    bool previewDownsampledDirty_ = true;
     bool previewDirty_ = true;
     af::render::GlyphAtlas previewAtlas_;
-    std::vector<uint8_t> previewCellRgb_;
     std::vector<uint8_t> previewAsciiRgb_;
     std::vector<uint8_t> previewOrigBgra_;
     std::vector<uint8_t> previewAsciiBgra_;
     std::unique_ptr<Gdiplus::Bitmap> origBmp_;
     std::unique_ptr<Gdiplus::Bitmap> asciiBmp_;
-
-    // Ambient shader background quarter-res buffer
-    std::unique_ptr<Gdiplus::Bitmap> bgQuarterBmp_;
-    std::vector<uint32_t> bgPixels_;
-    int bgQWidth_ = 0;
-    int bgQHeight_ = 0;
-    float bgLastPhase_ = -1.0f;
 
     // Background load / render workers
     std::mutex mu_;

@@ -18,10 +18,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     Gdiplus::GdiplusStartup(&gpToken, &gpIn, nullptr);
 
     bool smokeTest = lpCmdLine && wcsstr(lpCmdLine, L"--smoke-test") != nullptr;
+    std::wstring dumpUiPath;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (wcsncmp(argv[i], L"--dump-ui=", 10) == 0) {
+                dumpUiPath = argv[i] + 10;
+            }
+        }
+    }
 
     {
         af::ui::StudioWindow win;
-        if (!win.create(hInst, smokeTest)) {
+        if (!win.create(hInst, smokeTest, dumpUiPath)) {
+            if (argv) LocalFree(argv);
             Gdiplus::GdiplusShutdown(gpToken);
             CoUninitialize();
             return 1;
@@ -29,20 +40,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         win.show();
 
         if (smokeTest) {
-            SetTimer(win.hwnd(), TIMER_SMOKE_EXIT, 2200, nullptr);
-        } else if (lpCmdLine && lpCmdLine[0] != L'\0') {
-            int argc = 0;
-            LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-            if (argv) {
-                if (argc >= 2 && argv[1][0] != L'-') {
-                    DWORD attr = GetFileAttributesW(argv[1]);
-                    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                        win.loadVideoFile(argv[1]);
-                    }
-                }
-                LocalFree(argv);
+            SetTimer(win.hwnd(), TIMER_SMOKE_EXIT, 1800, nullptr);
+        } else if (argv && argc >= 2 && argv[1][0] != L'-') {
+            DWORD attr = GetFileAttributesW(argv[1]);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                win.loadVideoFile(argv[1]);
             }
         }
+        if (argv) LocalFree(argv);
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

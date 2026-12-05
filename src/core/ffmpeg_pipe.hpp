@@ -1,6 +1,9 @@
 #pragma once
 #include "core/types.hpp"
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace af::media {
@@ -21,6 +24,16 @@ bool extractRgbFrame(const FfmpegPaths& ff,
                      int w, int h,
                      bool fillFrame,
                      std::vector<uint8_t>& outRgb);
+
+// Extracts up to maxFrames evenly-spaced preview frames in a SINGLE fast FFmpeg pass.
+bool extractPreviewStrip(const FfmpegPaths& ff,
+                         const std::wstring& inputPath,
+                         double durationSec,
+                         int w, int h,
+                         bool fillFrame,
+                         int maxFrames,
+                         std::vector<std::vector<uint8_t>>& outFrames,
+                         std::atomic<bool>* cancelFlag = nullptr);
 
 // Writes a JPEG file directly from an RGB24 frame buffer (used for Wallpaper Engine preview.jpg).
 bool saveRgbAsJpeg(const FfmpegPaths& ff,
@@ -60,9 +73,13 @@ public:
     void abort();
 
 private:
+    void stopErrThread();
     HANDLE hProc_ = nullptr;
     HANDLE hPipeWrite_ = nullptr;
     HANDLE hErrRead_ = nullptr;
+    std::thread errThread_;
+    std::mutex errMu_;
+    std::string errLog_;
 };
 
 } // namespace af::media

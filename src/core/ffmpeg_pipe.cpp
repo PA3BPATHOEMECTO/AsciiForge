@@ -29,7 +29,6 @@ static std::wstring findBinary(const wchar_t* exeName) {
         return std::wstring(found);
     }
 
-    // Check common WinGet / Scoop / Chocolatey / C:\ffmpeg locations
     wchar_t localApp[MAX_PATH]{};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localApp))) {
         fs::path wgRoot = fs::path(localApp) / L"Microsoft" / L"WinGet" / L"Packages";
@@ -156,12 +155,12 @@ static bool runRawBinaryStdout(const std::wstring& cmdLine, size_t expectedBytes
     return true;
 }
 
-static std::wstring buildScaleFilter(int w, int h, bool fillFrame) {
-    wchar_t buf[256];
+static std::wstring buildScaleFilter(int w, int h, bool fillFrame, const wchar_t* flags = L"area") {
+    wchar_t buf[320];
     if (fillFrame) {
-        swprintf_s(buf, L"scale=%d:%d:force_original_aspect_ratio=increase:flags=area,crop=%d:%d,setsar=1", w, h, w, h);
+        swprintf_s(buf, L"scale=%d:%d:force_original_aspect_ratio=increase:flags=%s,crop=%d:%d,setsar=1", w, h, flags, w, h);
     } else {
-        swprintf_s(buf, L"scale=%d:%d:force_original_aspect_ratio=decrease:flags=area,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1", w, h, w, h);
+        swprintf_s(buf, L"scale=%d:%d:force_original_aspect_ratio=decrease:flags=%s,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1", w, h, flags, w, h);
     }
     return buf;
 }
@@ -187,18 +186,15 @@ FfmpegPaths findFfmpeg() {
 MediaInfo probeMedia(const FfmpegPaths& ff, const std::wstring& inputPath) {
     MediaInfo mi;
     if (!ff.valid || !fileExists(inputPath)) return mi;
-
-    const std::wstring& probeBin = !ff.ffprobeExe.empty() ? ff.ffprobeExe : ff.ffmpegExe;
     if (ff.ffprobeExe.empty()) return mi;
 
-    std::wstring cmd = q(probeBin) + L" -v error -show_entries format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames -of default=noprint_wrappers=1 " + q(inputPath);
+    std::wstring cmd = q(ff.ffprobeExe) + L" -v error -show_entries format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames -of default=noprint_wrappers=1 " + q(inputPath);
     std::string out;
     if (!runCaptureStdout(cmd, out, 10000)) return mi;
 
     std::istringstream ss(out);
     std::string line;
     bool inVideo = false;
-    std::string curType;
     while (std::getline(ss, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         size_t eq = line.find('=');
@@ -206,7 +202,6 @@ MediaInfo probeMedia(const FfmpegPaths& ff, const std::wstring& inputPath) {
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
         if (k == "codec_type") {
-            curType = v;
             inVideo = (v == "video");
             if (v == "audio") mi.hasAudio = true;
         } else if (k == "duration") {
@@ -244,11 +239,84 @@ bool extractRgbFrame(const FfmpegPaths& ff, const std::wstring& inputPath, doubl
     wchar_t tbuf[64];
     swprintf_s(tbuf, L"%.3f", std::max(0.0, timeSec));
 
-    std::wstring vf = buildScaleFilter(w, h, fillFrame);
-    std::wstring cmd = q(ff.ffmpegExe) + L" -v error -ss " + tbuf + L" -i " + q(inputPath) +
+    std::wstring vf = buildScaleFilter(w, h, fillFrame, L"bilinear");
+    std::wstring cmd = q(ff.ffmpegExe) + L" -nostats -loglevel error -ss " + tbuf + L" -i " + q(inputPath) +
                        L" -frames:v 1 -vf " + q(vf) + L" -f rawvideo -pix_fmt rgb24 pipe:1";
     size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
     return runRawBinaryStdout(cmd, need, outRgb);
+}
+
+bool extractPreviewStrip(const FfmpegPaths& ff, const std::wstring& inputPath, double durationSec,
+                         int w, int h, bool fillFrame, int maxFrames,
+                         std::vector<std::vector<uint8_t>>& outFrames, std::atomic<bool>* cancelFlag) {
+    outFrames.clear();
+    if (!ff.valid || w <= 0 || h <= 0 || maxFrames <= 0) return false;
+
+    double dur = std::max(0.5, durationSec);
+    double sampleFps = std::clamp(static_cast<double>(maxFrames) / dur, 0.08, 30.0);
+    wchar_t fpsBuf[32];
+    swprintf_s(fpsBuf, L"%.4f", sampleFps);
+
+    std::wstring vf = L"fps=" + std::wstring(fpsBuf) + L"," + buildScaleFilter(w, h, fillFrame, L"bilinear");
+    std::wstring cmd = q(ff.ffmpegExe) + L" -nostats -loglevel error -i " + q(inputPath) +
+                       L" -vf " + q(vf) + L" -frames:v " + std::to_wstring(maxFrames) +
+                       L" -f rawvideo -pix_fmt rgb24 pipe:1";
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rPipe = nullptr, wPipe = nullptr;
+    if (!CreatePipe(&rPipe, &wPipe, &sa, 1 << 20)) return false;
+    SetHandleInformation(rPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wPipe;
+    si.hStdError = hNul ? hNul : wPipe;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    std::vector<wchar_t> c(cmd.begin(), cmd.end());
+    c.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wPipe);
+    if (hNul) CloseHandle(hNul);
+    if (!ok) {
+        CloseHandle(rPipe);
+        return false;
+    }
+
+    const size_t frameBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
+    std::vector<uint8_t> cur(frameBytes);
+    size_t got = 0;
+    uint8_t tmp[65536];
+    DWORD n = 0;
+    while (!(cancelFlag && cancelFlag->load())) {
+        if (!ReadFile(rPipe, tmp, sizeof(tmp), &n, nullptr) || n == 0) break;
+        size_t off = 0;
+        while (off < n) {
+            size_t take = std::min(static_cast<size_t>(n) - off, frameBytes - got);
+            std::memcpy(cur.data() + got, tmp + off, take);
+            got += take;
+            off += take;
+            if (got == frameBytes) {
+                outFrames.push_back(cur);
+                got = 0;
+                if (static_cast<int>(outFrames.size()) >= maxFrames) break;
+            }
+        }
+        if (static_cast<int>(outFrames.size()) >= maxFrames) break;
+    }
+
+    CloseHandle(rPipe);
+    if (WaitForSingleObject(pi.hProcess, 2000) == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !outFrames.empty();
 }
 
 bool saveRgbAsJpeg(const FfmpegPaths& ff, const uint8_t* rgb, int w, int h, const std::wstring& outJpgPath) {
@@ -261,7 +329,7 @@ bool saveRgbAsJpeg(const FfmpegPaths& ff, const uint8_t* rgb, int w, int h, cons
 
     wchar_t szBuf[64];
     swprintf_s(szBuf, L"%dx%d", w, h);
-    std::wstring cmd = q(ff.ffmpegExe) + L" -y -v error -f rawvideo -pixel_format rgb24 -video_size " + szBuf +
+    std::wstring cmd = q(ff.ffmpegExe) + L" -y -nostats -loglevel error -f rawvideo -pixel_format rgb24 -video_size " + szBuf +
                        L" -i pipe:0 -frames:v 1 -vf \"scale=960:-1\" -q:v 3 " + q(outJpgPath);
 
     STARTUPINFOW si{};
@@ -316,8 +384,8 @@ bool DecodeStream::open(const FfmpegPaths& ff, const std::wstring& inputPath,
 
     wchar_t fpsBuf[32];
     swprintf_s(fpsBuf, L"%.3f", outFps > 0.1 ? outFps : 30.0);
-    std::wstring vf = buildScaleFilter(cols, rows, fillFrame) + L",fps=" + fpsBuf;
-    std::wstring cmd = q(ff.ffmpegExe) + L" -v error -i " + q(inputPath) +
+    std::wstring vf = buildScaleFilter(cols, rows, fillFrame, L"area") + L",fps=" + fpsBuf;
+    std::wstring cmd = q(ff.ffmpegExe) + L" -nostats -loglevel error -i " + q(inputPath) +
                        L" -vf " + q(vf) + L" -f rawvideo -pix_fmt rgb24 pipe:1";
 
     STARTUPINFOW si{};
@@ -376,10 +444,20 @@ void DecodeStream::close() {
 
 EncodeStream::~EncodeStream() { abort(); }
 
+void EncodeStream::stopErrThread() {
+    if (errThread_.joinable()) errThread_.join();
+    if (hErrRead_) {
+        CloseHandle(hErrRead_);
+        hErrRead_ = nullptr;
+    }
+}
+
 bool EncodeStream::open(const FfmpegPaths& ff, const std::wstring& outMp4Path,
                         const std::wstring& audioSourcePath, bool keepAudio,
                         int width, int height, double fps, int crf) {
     abort();
+    width = (width + 1) & ~1;
+    height = (height + 1) & ~1;
     if (!ff.valid || width <= 0 || height <= 0) return false;
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -387,7 +465,7 @@ bool EncodeStream::open(const FfmpegPaths& ff, const std::wstring& outMp4Path,
     HANDLE errR = nullptr, errW = nullptr;
     if (!CreatePipe(&inR, &inW, &sa, 1 << 22)) return false;
     SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
-    if (!CreatePipe(&errR, &errW, &sa, 0)) {
+    if (!CreatePipe(&errR, &errW, &sa, 65536)) {
         CloseHandle(inR); CloseHandle(inW);
         return false;
     }
@@ -399,10 +477,10 @@ bool EncodeStream::open(const FfmpegPaths& ff, const std::wstring& outMp4Path,
     swprintf_s(crfBuf, L"%d", std::clamp(crf, 12, 28));
 
     std::wstring cmd = q(ff.ffmpegExe) +
-        L" -y -v error -f rawvideo -pixel_format rgb24 -video_size " + szBuf +
+        L" -y -nostats -loglevel error -f rawvideo -pixel_format rgb24 -video_size " + szBuf +
         L" -framerate " + fpsBuf + L" -i pipe:0 ";
     if (keepAudio && !audioSourcePath.empty()) {
-        cmd += L"-i " + q(audioSourcePath) + L" -map 0:v:0 -map 1:a:0 -c:a aac -b:a 192k -shortest ";
+        cmd += L"-i " + q(audioSourcePath) + L" -map 0:v:0 -map 1:a:0? -c:a aac -b:a 192k -shortest ";
     }
     cmd += L"-c:v libx264 -preset fast -crf " + std::wstring(crfBuf) +
            L" -pix_fmt yuv420p -movflags +faststart " + q(outMp4Path);
@@ -426,10 +504,25 @@ bool EncodeStream::open(const FfmpegPaths& ff, const std::wstring& outMp4Path,
         CloseHandle(errR);
         return false;
     }
+
     CloseHandle(pi.hThread);
     hProc_ = pi.hProcess;
     hPipeWrite_ = inW;
     hErrRead_ = errR;
+
+    {
+        std::lock_guard<std::mutex> lk(errMu_);
+        errLog_.clear();
+    }
+    // Continuously drain stderr pipe in background so FFmpeg never blocks on 4KB/64KB pipe fill!
+    errThread_ = std::thread([this, errR]() {
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(errR, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            std::lock_guard<std::mutex> lk(errMu_);
+            if (errLog_.size() < 16384) errLog_.append(buf, n);
+        }
+    });
     return true;
 }
 
@@ -452,31 +545,32 @@ bool EncodeStream::finish(std::string* outError) {
         CloseHandle(hPipeWrite_);
         hPipeWrite_ = nullptr;
     }
-    std::string errText;
-    if (hErrRead_) {
-        errText = readPipeAll(hErrRead_);
-        CloseHandle(hErrRead_);
-        hErrRead_ = nullptr;
+    if (hProc_) {
+        // Wait generously for -movflags +faststart to relocate moov atom cleanly
+        WaitForSingleObject(hProc_, 180000);
     }
+    stopErrThread();
     if (!hProc_) return false;
-    WaitForSingleObject(hProc_, 60000);
     DWORD code = 1;
     GetExitCodeProcess(hProc_, &code);
     CloseHandle(hProc_);
     hProc_ = nullptr;
-    if (outError) *outError = errText;
+    if (outError) {
+        std::lock_guard<std::mutex> lk(errMu_);
+        *outError = errLog_;
+    }
     return code == 0;
 }
 
 void EncodeStream::abort() {
     if (hPipeWrite_) { CloseHandle(hPipeWrite_); hPipeWrite_ = nullptr; }
-    if (hErrRead_) { CloseHandle(hErrRead_); hErrRead_ = nullptr; }
     if (hProc_) {
         TerminateProcess(hProc_, 1);
-        WaitForSingleObject(hProc_, 1000);
+        WaitForSingleObject(hProc_, 1500);
         CloseHandle(hProc_);
         hProc_ = nullptr;
     }
+    stopErrThread();
 }
 
 } // namespace af::media
